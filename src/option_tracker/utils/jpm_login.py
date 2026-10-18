@@ -1,5 +1,5 @@
 """
-JPMorgan Workspace Login Automation Module.
+JPMorgan Workspace Login Automation Module (Updated for workspace.jpmchase.com)
 Handles automated login and ICA client launch for JPM Workspace.
 """
 # /// script
@@ -7,7 +7,6 @@ Handles automated login and ICA client launch for JPM Workspace.
 #   "selenium>=4.34.2"
 # ]
 # ///
-
 import os
 import subprocess
 import sys
@@ -18,6 +17,7 @@ from typing import Optional
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.firefox.options import Options
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support import expected_conditions as EC
@@ -29,9 +29,10 @@ class WorkspaceConfig:
     """Configuration settings for JPM workspace."""
     username: str = os.getenv("JPM_USER", "")
     password: str = os.getenv("JPM_PASSWORD", "")
-    url: str = "http://myworkspace.jpmchase.com"
+    url: str = "https://workspace.jpmchase.com/"
     download_dir: Path = Path.home() / "Downloads"
     ica_path: Path = Path("/opt/Citrix/ICAClient/wfica.sh")
+    app_alt: str = "ENT_CDC2_PRD_14"  # The alt text of the target application icon
 
     def validate(self) -> None:
         """Validate configuration settings."""
@@ -44,98 +45,136 @@ class WorkspaceConfig:
 class WorkspaceAutomation:
     """Automates JPMorgan Workspace login and ICA client launch."""
 
-    XPATHS = {
-        "login": '//*[@id="login"]',
-        "password1": '(//input[@type="password"])[1]',
-        "password2": '(//input[@type="password"])[2]',
-        "submit": '//*[@id="loginBtn"]',
-        "install": '//*[@id="protocolhandler-welcome-installButton"]',
-        "detect": '//*[@id="protocolhandler-detect-alreadyInstalledLink"]',
-        "disclaimer": '//*[@id="jpmcAcceptDisclaimerBtn"]',
-        "workspace": '//*[@class="storeapp-name" and contains(text(),"CDC2")]',
-        "open": '//*[@class="theme-highlight-color appDetails-actions-text" and contains(text(),"Open")]',
+    # Updated locators for the new workspace.jpmchase.com flow
+    LOCATORS = {
+        "username": (By.ID, "userNameInput"),
+        "password": (By.ID, "usernamePagePassword"),
+        "passcode": (By.ID, "passcodeInput"),
+        "detect_receiver": (By.ID, "protocolhandler-welcome-installButton"),
+        "already_installed": (By.ID, "protocolhandler-detect-alreadyInstalledLink"),
+        # Target application icon
+        "app_icon": (By.CSS_SELECTOR, 'img.storeapp-icon[alt="ENT_CDC2_PRD_14"]'),
     }
 
     def __init__(self, config: WorkspaceConfig, passcode: str):
-        """Initialize automation with configuration and passcode."""
         self.config = config
         self.passcode = passcode
         self.driver: Optional[webdriver.Firefox] = None
         self.config.validate()
 
     def _log(self, message: str) -> None:
-        """Print status message with timestamp."""
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}")
 
-    def _wait_for_element(self, xpath: str, timeout: int = 20) -> WebElement:
-        """Wait for element and return when clickable."""
+    def _wait_for(self, locator: tuple, timeout: int = 20) -> WebElement:
+        """Wait until the element is clickable and return it."""
         return WebDriverWait(self.driver, timeout).until(
-            EC.element_to_be_clickable((By.XPATH, xpath))
+            EC.element_to_be_clickable(locator)
         )
 
     def _clean_ica_files(self) -> None:
         """Remove existing ICA files from download directory."""
         for ica_file in self.config.download_dir.glob("*.ica"):
             ica_file.unlink(missing_ok=True)
-            self._log(f"Removed ICA file: {ica_file}")
+            self._log(f"Removed old ICA file: {ica_file}")
 
     def _wait_for_download(self, timeout: int = 60) -> Path:
-        """Wait for and return new ICA file, with timeout."""
+        """Wait for a new .ica file to appear."""
         self._log("Waiting for ICA file download...")
         start = time.time()
         while time.time() - start < timeout:
-            ica_file = next((f for f in self.config.download_dir.glob("*.ica")), None)
-            if ica_file:
+            ica_files = list(self.config.download_dir.glob("*.ica"))
+            if ica_files:
+                ica_file = ica_files[0]
                 self._log(f"Found ICA file: {ica_file}")
                 return ica_file
             time.sleep(1)
         raise TimeoutError("Timed out waiting for ICA file download.")
 
     def _login(self) -> None:
-        """Execute login sequence."""
+        """Perform the new multi-page login flow."""
         self._log("Starting login sequence...")
-        self._wait_for_element(self.XPATHS["login"]).send_keys(self.config.username)
-        self._wait_for_element(self.XPATHS["password1"]).send_keys(self.config.password)
-        self._wait_for_element(self.XPATHS["password2"]).send_keys(self.passcode)
-        self._wait_for_element(self.XPATHS["submit"]).click()
-        self._log("Login completed")
 
-    def _setup_and_launch_workspace(self) -> None:
-        """Configure protocol handlers and launch workspace application."""
-        self._log("Setting up handlers and launching workspace...")
-        for action in ("install", "detect", "disclaimer"):
-            try:
-                self._wait_for_element(self.XPATHS[action], timeout=5).click()
-            except Exception:
-                pass  # Element may not always be present
-        self._wait_for_element(self.XPATHS["workspace"]).click()
-        self._wait_for_element(self.XPATHS["open"]).click()
-        self._log("Workspace setup and launch completed")
+        # 1. Username
+        username_field = self._wait_for(self.LOCATORS["username"])
+        username_field.clear()
+        username_field.send_keys(self.config.username)
+        username_field.send_keys(Keys.ENTER)  # triggers paginationManager.validateAndNext()
+        self._log("Username entered")
+
+        # 2. Password
+        password_field = self._wait_for(self.LOCATORS["password"])
+        password_field.clear()
+        password_field.send_keys(self.config.password)
+        password_field.send_keys(Keys.ENTER)  # triggers submitSignIn()
+        self._log("Password entered")
+
+        # 3. Passcode / Token
+        passcode_field = self._wait_for(self.LOCATORS["passcode"])
+        passcode_field.clear()
+        passcode_field.send_keys(self.passcode)
+        passcode_field.send_keys(Keys.ENTER)
+        self._log("Passcode entered – login submitted")
+
+    def _setup_protocol_handler_and_launch(self) -> None:
+        """Handle Citrix protocol detection and open the target application."""
+        self._log("Setting up protocol handler...")
+
+        # Click "Detect Workspace App"
+        try:
+            self._wait_for(self.LOCATORS["detect_receiver"], timeout=10).click()
+            self._log("Clicked 'Detect Workspace App'")
+        except Exception:
+            self._log("'Detect Workspace App' button not found – continuing")
+
+        # Click "Already installed"
+        try:
+            self._wait_for(self.LOCATORS["already_installed"], timeout=10).click()
+            self._log("Clicked 'Already installed'")
+        except Exception:
+            self._log("'Already installed' link not found – continuing")
+
+        # Click the target application icon
+        self._log(f"Looking for application with alt='{self.config.app_alt}'...")
+        app_icon = self._wait_for(self.LOCATORS["app_icon"], timeout=25)
+
+        try:
+            app_icon.click()
+        except Exception:
+            self._log("Native click intercepted – using JavaScript click")
+            self.driver.execute_script("arguments[0].click();", app_icon)
+
+        self._log("Application icon clicked")
 
     def _start_ica_client(self, ica_file: Path) -> None:
-        """Launch ICA client with downloaded file."""
-        self._log(f"Starting ICA client with file: {ica_file}")
+        """Launch the local Citrix ICA client."""
+        self._log(f"Launching ICA client with: {ica_file}")
         subprocess.Popen(
             [str(self.config.ica_path), str(ica_file)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
     def _setup_driver_and_run(self) -> None:
-        """Setup webdriver, perform login, launch workspace, and cleanup."""
+        """Main browser automation sequence."""
         options = Options()
+        # options.add_argument("-headless")  # uncomment if you want headless
+
         with webdriver.Firefox(options=options) as driver:
             self.driver = driver
             driver.get(self.config.url)
-            self._log("Browser opened and navigated to workspace URL")
+            self._log(f"Navigated to {self.config.url}")
+
             self._login()
-            self._setup_and_launch_workspace()
+            self._setup_protocol_handler_and_launch()
+
             ica_file = self._wait_for_download()
             self._start_ica_client(ica_file)
-            self._log("Browser closed")
+
+            self._log("Automation sequence finished – browser will close")
 
     def run(self) -> None:
-        """Execute complete automation sequence."""
-        self._log("Starting workspace automation...")
+        """Entry point for the full automation."""
+        self._log("Starting JPM Workspace automation...")
         try:
             self._clean_ica_files()
             self._setup_driver_and_run()
@@ -145,12 +184,11 @@ class WorkspaceAutomation:
             raise
 
 
-
 def main() -> None:
-    """Script entry point."""
     if len(sys.argv) != 2:
         print("Usage: python jpm_login.py <passcode>")
         sys.exit(1)
+
     try:
         config = WorkspaceConfig()
         automation = WorkspaceAutomation(config, sys.argv[1])
@@ -162,3 +200,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
