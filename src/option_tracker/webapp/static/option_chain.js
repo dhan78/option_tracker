@@ -413,43 +413,73 @@ function emBadge() {
   el.textContent = `↔ Exp move ±$${fmt(m.em, 1)} (${fmt(m.lo, 0)}–${fmt(m.hi, 0)})`;
 }
 
-// Badge showing front ATM IV, its 52-week rank, and the typical sellable peak (CC target).
+// Badge: 30-day constant-maturity IV and its percentile; RV percentile stands in until 60+ daily closes exist.
 function ivBadge() {
   const el = document.getElementById("iv-badge");
   if (!el) return;
   const cur = atmIv();
-  if (cur == null) { el.textContent = ""; return; }
-  const st = state.ivStats;
-  let cls = "iv-badge", tag = "", colored = false;
-  // Prefer persisted 52-week context (IV-Rank) once we have enough daily history.
-  if (st && st.days >= 10 && st.iv_rank != null) {
-    tag = ` · Rank ${fmt(st.iv_rank, 0)}% (52w ${fmt(st.iv52_low, 0)}–${fmt(st.iv52_high, 0)})`;
-    if (st.peak_median != null) tag += ` · sell ≥ ${fmt(st.peak_median, 0)}`;
-    if (st.iv_rank >= 60) { cls += " spiking"; colored = true; }
-    else if (st.iv_rank >= 35) { cls += " elevated"; colored = true; }
-    else if (st.iv_rank <= 20) { cls += " crushed"; colored = true; }
-  } else {
-    // Fallback to intraday session range until the daily table fills in.
-    const ivs = state.pinHistory.map((p) => p.atm_iv).filter((v) => v != null);
-    if (ivs.length > 3) {
-      const lo = Math.min(...ivs), hi = Math.max(...ivs), span = hi - lo;
-      tag = ` · day ${fmt(lo, 0)}–${fmt(hi, 0)}`;
-      if (span >= 3) {
-        const pos = (cur - lo) / span;
-        if (pos >= 0.8) { cls += " spiking"; tag += " ▲ spiking"; colored = true; }
-        else if (pos >= 0.55) { cls += " elevated"; tag += " ▲"; colored = true; }
-        else if (pos <= 0.2) { cls += " crushed"; tag += " ▼ crushed"; colored = true; }
+  const st = state.ivStats || {};
+  const cm30 = st.cm30 != null ? st.cm30 : null;
+  if (cur == null && cm30 == null) { el.textContent = ""; return; }
+  let level = null, text;
+  if (cm30 != null) {
+    text = `σ 30d IV ${fmt(cm30, 1)}%`;
+    if (st.ivp30 != null) {
+      level = st.ivp30;
+      text += ` · IVP ${fmt(st.ivp30, 0)}%`;
+    } else {
+      text += ` · IVP n/a (${st.cm30_days || 0}/${st.ivp_min_days || 60}d)`;
+      if (st.rv && st.rv.rv_pct != null) {
+        level = st.rv.rv_pct;
+        text += ` · RV ${fmt(st.rv.rv20, 0)}% pctl ${fmt(st.rv.rv_pct, 0)} (proxy)`;
       }
     }
+    if (st.earn30_today) text += " · \u26a1 incl. earnings";
+  } else {
+    text = `σ IV ${fmt(cur, 1)}% (front)`;
   }
-  // Absolute-level fallback so the badge is never uninformatively grey.
-  if (!colored) {
-    if (cur >= 60) cls += " spiking";
-    else if (cur >= 45) cls += " elevated";
-    else if (cur <= 30) cls += " crushed";
-  }
+  let cls = "iv-badge";
+  if (level != null) cls += level >= 60 ? " spiking" : level >= 35 ? " elevated" : level <= 20 ? " crushed" : "";
+  const tip = cm30 == null ? "Constant-maturity IV not available yet" : [
+    `30d constant-maturity ATM IV: ${fmt(cm30, 1)}%` + (st.ivp30 != null ? ` · percentile ${fmt(st.ivp30, 0)} · rank ${fmt(st.ivr30, 0)} (${st.cm30_days}d, ${fmt(st.cm30_low, 0)}–${fmt(st.cm30_high, 0)})` : ` · ${st.cm30_days || 0} of ${st.ivp_min_days || 60} daily closes needed for a percentile`),
+    `7d constant-maturity ATM IV: ${fmt(st.cm7, 1)}%` + (st.ivp7 != null ? ` · percentile ${fmt(st.ivp7, 0)}` : "") + (st.earn7_today ? " \u26a1 incl. earnings" : ""),
+    `Front-expiry ATM IV: ${fmt(cur, 1)}%`,
+    st.rv ? `20d realized vol: ${fmt(st.rv.rv20, 1)}% · percentile ${fmt(st.rv.rv_pct, 0)} over ${st.rv.days}d` : "",
+    st.peak_median != null ? `Median daily front-IV peak: ${fmt(st.peak_median, 0)}%` : "",
+  ].filter(Boolean).join("\n");
   el.className = cls;
-  el.textContent = `σ IV ${fmt(cur, 1)}%${tag}`;
+  el.title = tip;
+  el.textContent = text;
+}
+
+// 1DTE IV Rank: colour follows the same-weekday rank (normalises Fri->Mon weekend decay) when available.
+state.ivLookback = 30;
+function dte1Badge() {
+  const el = document.getElementById("dte1-badge");
+  if (!el) return;
+  const d = state.dte1;
+  if (!d) { el.textContent = ""; el.title = ""; return; }
+  if (d.iv == null) {
+    const nx = wheelNextExpiry();
+    el.className = "iv-badge";
+    el.textContent = `none today \u2014 no expiry settles tomorrow${nx ? ` (next: ${nx})` : ""}; ranks update on days with a next-day expiry`;
+    el.title = "With Mon/Wed/Fri weeklies a true 1DTE exists only on Tue, Thu and Fri; nothing is recorded on other days.";
+    return;
+  }
+  const r = (v, n) => (v != null ? fmt(v, 0) : `n/a (${n}/${d.min_obs})`);
+  let text = `${d.expiry} IV ${fmt(d.iv, 1)}%${d.weekend ? " \u00b7 wknd" : ""} \u00b7 IVR ${r(d.rank, d.n)}`;
+  text += ` \u00b7 ${d.weekday} IVR ${r(d.rank_dow, d.n_dow)} \u00b7 intraday IVR ${r(d.rank_intraday, d.n_intraday)}`;
+  const level = d.rank_dow != null ? d.rank_dow : d.rank;
+  el.className = "iv-badge" + (level == null ? "" : level >= 60 ? " spiking" : level >= 35 ? " elevated" : level <= 20 ? " crushed" : "");
+  const rng = (lo, hi) => (lo != null ? ` (${fmt(lo, 1)}\u2013${fmt(hi, 1)}%)` : "");
+  el.title = [
+    `1DTE expiry: ${d.expiry}${d.weekend ? " \u2014 spans a weekend, so IV runs hot vs weekday 1DTE" : ""}`,
+    `IVR vs ${d.lookback} trading-day closes: ${r(d.rank, d.n)} \u00b7 n=${d.n}${rng(d.low, d.high)}`,
+    `IVR vs same weekday (${d.weekday}) closes: ${r(d.rank_dow, d.n_dow)} \u00b7 n=${d.n_dow}${rng(d.low_dow, d.high_dow)}`,
+    `IVR vs intraday samples ${d.intraday_window} ET: ${r(d.rank_intraday, d.n_intraday)} \u00b7 n=${d.n_intraday}${rng(d.low_intraday, d.high_intraday)}`,
+    "Macro events (CPI/FOMC) are not flagged \u2014 check the calendar.",
+  ].join("\n");
+  el.textContent = text;
 }
 
 function gexPlotLines(gex) {
@@ -943,6 +973,8 @@ function updateWheel(payload) {
   bind("w-expiry", "expiry", false);
   const he = document.getElementById("w-hide-earn");
   if (he) he.addEventListener("change", () => { state.wheel.hideEarn = he.checked; renderWheel(); });
+  const lb = document.getElementById("w-ivlb");
+  if (lb) lb.addEventListener("change", () => { state.ivLookback = Number(lb.value) || 30; applyBlend(); });
 })();
 
 // ── Earnings: next report, EPS history/forecast, expiry event flags ─────
@@ -1165,7 +1197,7 @@ if (earningsPanel) earningsPanel.addEventListener("toggle", () => { if (earnings
 // Adjusted-OI blend: recompute GEX + charm off the cached chain at OI + k·volume.
 async function applyBlend() {
   try {
-    const resp = await fetch(qTicker(`/api/gex?k=${state.blendK}`));
+    const resp = await fetch(qTicker(`/api/gex?k=${state.blendK}&iv_lb=${state.ivLookback}`));
     const d = await resp.json();
     if (!d || d.error) return;
     updateGex({ gex: d.gex });
@@ -1173,8 +1205,10 @@ async function applyBlend() {
     if (d.pin_history) { state.pinHistory = d.pin_history; updatePinHistory(); } // server-persisted
     if (d.iv_stats) state.ivStats = d.iv_stats;
     if (d.iv_daily) state.ivDaily = d.iv_daily;
+    state.dte1 = d.dte1 || null;
     updateIvHistory();
     ivBadge();
+    dte1Badge();
   } catch (e) { /* keep last view on transient failure */ }
 }
 
@@ -1690,7 +1724,8 @@ function spotTitleHTML(tslaLast, spyLast) {
     const sign = chg >= 0 ? "+" : "";
     return `${name} $${px} <span style="color:${col}">${sign}${pct.toFixed(2)}%</span>`;
   };
-  return `${seg(TICKER, tslaLast, state.tslaPrev)} &nbsp;·&nbsp; ${seg("SPY", spyLast, state.spyPrev)}`;
+  const tag = state.spotPhase === "pre" ? `<span style="color:#b26a00;font-weight:bold">Pre-market</span> &nbsp;·&nbsp; ` : "";
+  return `${tag}${seg(TICKER, tslaLast, state.tslaPrev)} &nbsp;·&nbsp; ${seg("SPY", spyLast, state.spyPrev)}`;
 }
 
 function buildSpotChart(payload) {
@@ -1700,6 +1735,8 @@ function buildSpotChart(payload) {
   const spyLast = payload.spy_last;
   state.tslaPrev = prev;
   state.spyPrev = spyPrev;
+  state.spotPhase = payload.phase;
+  state.spotOpenAt = payload.openAt;
   state.spot = Highcharts.chart("spot-chart", {
     chart: { type: "line", height: 220, spacingTop: 16, zoomType: "x" },
     title: {
@@ -1777,6 +1814,15 @@ if (spotIntervalSel) {
     }
   });
 }
+
+// At the 9:30 ET open, rebuild the spot chart so the pre-market points are dropped.
+setInterval(() => {
+  if (state.spotPhase !== "pre" || state.spotPaused || !state.spotOpenAt || etAsUtcMs() < state.spotOpenAt) return;
+  const now = Date.now();
+  if (state.spotResetTry && now - state.spotResetTry < 15000) return; // retry if the server still says pre
+  state.spotResetTry = now;
+  loadSpot();
+}, 1000);
 
 const spotPanel = document.getElementById("spot-panel");
 let spotResyncTimer = null;

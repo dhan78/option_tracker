@@ -35,6 +35,8 @@ from option_tracker.webapp.data import (
     get_iv_daily_history,
     get_tracked_tickers,
     get_cached_earnings,
+    _earnings_within,
+    get_dte1_stats,
     DEFAULT_TICKER,
 )
 
@@ -69,7 +71,9 @@ async def _pin_recorder():
                 )
                 atm_iv = ((expiries[0] or {}).get("atm") or {}).get("avg_iv") if expiries else None
                 record_pin(gex, atm_iv, ticker)
-                record_iv_daily(atm_iv, payload.get("marketStatus"), ticker)
+                cm = payload.get("cm_iv") or {}
+                record_iv_daily(atm_iv, payload.get("marketStatus"), ticker, cm30=cm.get("cm30"),
+                                cm7=cm.get("cm7"), earn30=_earnings_within(ticker, 30), dte1=payload.get("dte1"))
             except Exception:
                 traceback.print_exc()
         await asyncio.sleep(_PIN_RECORD_INTERVAL)
@@ -168,7 +172,8 @@ def api_option_chain(ticker: str = Query(DEFAULT_TICKER)):
 
 
 @app.get("/api/gex")
-def api_gex(k: float = Query(0.0, ge=0.0, le=2.0), ticker: str = Query(DEFAULT_TICKER)):
+def api_gex(k: float = Query(0.0, ge=0.0, le=2.0), ticker: str = Query(DEFAULT_TICKER),
+            iv_lb: int = Query(30, ge=10, le=252)):
     """Recompute GEX + charm off the cached chain using adjusted OI (OI + k·vol)."""
     try:
         payload = get_cached_option_chain(ticker)
@@ -181,8 +186,10 @@ def api_gex(k: float = Query(0.0, ge=0.0, le=2.0), ticker: str = Query(DEFAULT_T
             "gex": gex,
             "charm": _compute_charm(expiries, spot, blend_k=k),
             "pin_history": get_pin_history(ticker),
-            "iv_stats": get_iv_stats(atm_iv, ticker),
+            "iv_stats": get_iv_stats(atm_iv, ticker, cm30=(payload.get("cm_iv") or {}).get("cm30"),
+                                     cm7=(payload.get("cm_iv") or {}).get("cm7")),
             "iv_daily": get_iv_daily_history(ticker),
+            "dte1": get_dte1_stats(ticker, payload.get("dte1"), iv_lb),
         }
     except Exception as exc:
         traceback.print_exc()
@@ -245,8 +252,9 @@ async def ws_spot(ws: WebSocket):
             await ws.send_text(orjson.dumps(
                 {"t": _et_epoch_ms(), "price": price, "spy": spy, "status": status}
             ).decode())
-            # Slow the stream when the market is closed (price won't move).
-            is_open = bool(status) and "open" in status.lower()
+            # Slow the stream when the market is closed (price won't move); pre-market counts as live.
+            s = (status or "").lower()
+            is_open = "open" in s or "pre" in s
             delay = cfg["interval"] if is_open else max(cfg["interval"], SPOT_CLOSED_INTERVAL_SECONDS)
             await asyncio.sleep(delay)
     except WebSocketDisconnect:

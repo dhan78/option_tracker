@@ -143,11 +143,33 @@ def _iv_db_conn():
                 conn.commit()
         except Exception:
             traceback.print_exc()
+    have = {r[1] for r in conn.execute("PRAGMA table_info(iv_daily)").fetchall()}
+    for col, typ in (("cm30_close", "REAL"), ("cm7_close", "REAL"), ("earn30", "INTEGER"),
+                     ("dte1_iv", "REAL"), ("dte1_expiry", "TEXT"), ("dte1_weekend", "INTEGER")):
+        if col not in have:
+            conn.execute(f"ALTER TABLE iv_daily ADD COLUMN {col} {typ}")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS iv_intraday (
+            ticker  TEXT,
+            date    TEXT,
+            bucket  TEXT,
+            dte1_iv REAL,
+            PRIMARY KEY (ticker, date, bucket)
+        )"""
+    )
     return conn
 
 
-def record_iv_daily(atm_iv, market_status=None, ticker=DEFAULT_TICKER):
-    """Upsert today's ATM-IV OHLC row for a ticker. Only captures IV during market hours."""
+_intraday_pruned = {}  # ticker -> date last pruned
+_INTRADAY_KEEP_DAYS = 120
+
+
+def _bucket(dt, minutes=5):
+    return f"{dt.hour:02d}:{dt.minute // minutes * minutes:02d}"
+
+
+def record_iv_daily(atm_iv, market_status=None, ticker=DEFAULT_TICKER, cm30=None, cm7=None, earn30=None, dte1=None):
+    """Upsert today's ATM-IV OHLC row plus constant-maturity / 1DTE closes. Only captures during market hours."""
     if atm_iv is None:
         return
     if market_status is not None and "open" not in str(market_status).lower():
@@ -179,6 +201,26 @@ def record_iv_daily(atm_iv, market_status=None, ticker=DEFAULT_TICKER):
                     "UPDATE iv_daily SET iv_high=?, iv_low=?, iv_close=?, iv_high_tm=?, updated_tm=? WHERE ticker=? AND date=?",
                     (new_hi, new_lo, iv, new_hi_tm, tm, ticker, d),
                 )
+            # Last in-session sample wins, so the stored value is the ~4pm close.
+            cur.execute(
+                "UPDATE iv_daily SET cm30_close=COALESCE(?, cm30_close), cm7_close=COALESCE(?, cm7_close),"
+                " earn30=COALESCE(?, earn30) WHERE ticker=? AND date=?",
+                (_to_float(cm30), _to_float(cm7), None if earn30 is None else int(bool(earn30)), ticker, d),
+            )
+            d1 = _to_float((dte1 or {}).get("iv"))
+            if d1 is not None and d1 > 0:
+                cur.execute(
+                    "UPDATE iv_daily SET dte1_iv=?, dte1_expiry=?, dte1_weekend=? WHERE ticker=? AND date=?",
+                    (d1, dte1.get("expiry"), int(bool(dte1.get("weekend"))), ticker, d),
+                )
+                cur.execute(
+                    "INSERT OR REPLACE INTO iv_intraday(ticker,date,bucket,dte1_iv) VALUES(?,?,?,?)",
+                    (ticker, d, _bucket(now), d1),
+                )
+            if _intraday_pruned.get(ticker) != d:
+                cutoff = (now - pd.Timedelta(days=_INTRADAY_KEEP_DAYS)).strftime("%Y-%m-%d")
+                cur.execute("DELETE FROM iv_intraday WHERE ticker=? AND date<?", (ticker, cutoff))
+                _intraday_pruned[ticker] = d
             conn.commit()
         except Exception:
             traceback.print_exc()
@@ -193,9 +235,10 @@ def _percentile(sorted_vals, p):
     return sorted_vals[i]
 
 
-def get_iv_stats(current_iv=None, ticker=DEFAULT_TICKER, lookback_days=252):
-    """IV-rank plus the distribution of daily IV *peaks* to guide premium selling."""
+def get_iv_stats(current_iv=None, ticker=DEFAULT_TICKER, lookback_days=252, cm30=None, cm7=None):
+    """IV percentile on constant-maturity IV, legacy front-expiry rank/peaks, and an RV-percentile proxy."""
     ticker = _norm_ticker(ticker)
+    today = et_now().strftime("%Y-%m-%d")
     with _iv_db_lock:
         conn = _iv_db_conn()
         try:
@@ -203,18 +246,26 @@ def get_iv_stats(current_iv=None, ticker=DEFAULT_TICKER, lookback_days=252):
                 "SELECT date, iv_high, iv_low, iv_close FROM iv_daily WHERE ticker=? ORDER BY date DESC LIMIT ?",
                 (ticker, lookback_days),
             ).fetchall()
+            cm_rows = conn.execute(
+                "SELECT cm30_close, cm7_close, earn30 FROM iv_daily WHERE ticker=? AND date<? ORDER BY date DESC LIMIT ?",
+                (ticker, today, lookback_days),
+            ).fetchall()
         except Exception:
             traceback.print_exc()
-            rows = []
+            rows, cm_rows = [], []
         finally:
             conn.close()
+    stats = {"days": len(rows)}
+    stats.update(_cm_percentiles(cm30, cm7, cm_rows))
+    stats["earn30_today"] = _earnings_within(ticker, 30)
+    stats["earn7_today"] = _earnings_within(ticker, 7)
+    stats["rv"] = get_rv_stats(ticker)
     if not rows:
-        return {"days": 0}
+        return stats
     highs = sorted(r[1] for r in rows if r[1] is not None)
     allvals = [v for r in rows for v in (r[1], r[2], r[3]) if v is not None]
     lo52, hi52 = (min(allvals), max(allvals)) if allvals else (None, None)
-    stats = {
-        "days": len(rows),
+    stats.update({
         "iv52_low": lo52,
         "iv52_high": hi52,
         "peak_median": _percentile(highs, 0.5),
@@ -222,10 +273,189 @@ def get_iv_stats(current_iv=None, ticker=DEFAULT_TICKER, lookback_days=252):
         "peak_p75": _percentile(highs, 0.75),
         "today_date": rows[0][0],
         "today_high": rows[0][1],
-    }
+    })
     if current_iv is not None and lo52 is not None and hi52 is not None and hi52 > lo52:
         stats["iv_rank"] = round((_to_float(current_iv) - lo52) / (hi52 - lo52) * 100.0, 0)
     return stats
+
+
+# Percentiles need a real distribution; below this many prior closes we show n/a + the RV proxy.
+IV_PCT_MIN_DAYS = 60
+
+
+def _pct_rank(cur, hist):
+    """Share of history strictly below cur, ties counted half (0-100)."""
+    if cur is None or not hist:
+        return None
+    below = sum(1 for h in hist if h < cur)
+    ties = sum(1 for h in hist if h == cur)
+    return round((below + 0.5 * ties) / len(hist) * 100.0, 1)
+
+
+def _cm_percentiles(cm30, cm7, cm_rows):
+    h30 = [r[0] for r in cm_rows if r[0] is not None]
+    h7 = [r[1] for r in cm_rows if r[1] is not None]
+    cm30, cm7 = _to_float(cm30), _to_float(cm7)
+    out = {"cm30": cm30, "cm7": cm7, "cm30_days": len(h30), "cm7_days": len(h7), "ivp_min_days": IV_PCT_MIN_DAYS,
+           "earn30_days": sum(1 for r in cm_rows if r[0] is not None and r[2])}
+    out["ivp30"] = _pct_rank(cm30, h30) if len(h30) >= IV_PCT_MIN_DAYS else None
+    out["ivp7"] = _pct_rank(cm7, h7) if len(h7) >= IV_PCT_MIN_DAYS else None
+    if h30 and cm30 is not None:
+        lo, hi = min(h30 + [cm30]), max(h30 + [cm30])
+        out["cm30_low"], out["cm30_high"] = lo, hi
+        out["ivr30"] = round((cm30 - lo) / (hi - lo) * 100.0, 1) if hi > lo and len(h30) >= IV_PCT_MIN_DAYS else None
+    return out
+
+
+def _constant_maturity_iv(expiries, target_days, min_days=1.5):
+    """ATM IV (%) at a fixed calendar maturity: linear interpolation of total variance between bracketing expiries.
+
+    Expiries closer than ``min_days`` are skipped; their ATM IV collapses or spikes into settlement.
+    """
+    now = et_now()
+    pts = []
+    for e in expiries or []:
+        iv = _to_float((e.get("atm") or {}).get("avg_iv"))
+        if not iv or iv <= 0:
+            continue
+        try:
+            close = pd.to_datetime(e["expiry"], format="%b-%d-%Y").replace(hour=16)
+        except (KeyError, ValueError, TypeError):
+            continue
+        days = (close - now).total_seconds() / 86400.0
+        if days >= min_days:
+            pts.append((days, iv / 100.0))
+    if not pts:
+        return None
+    pts.sort()
+    lo = [p for p in pts if p[0] <= target_days]
+    hi = [p for p in pts if p[0] >= target_days]
+    if not lo or not hi:
+        sig = (hi[0] if not lo else lo[-1])[1]  # flat-extrapolate beyond the listed range
+        return round(sig * 100.0, 2)
+    (d1, s1), (d2, s2) = lo[-1], hi[0]
+    if d2 == d1:
+        return round(s1 * 100.0, 2)
+    w = (target_days - d1) / (d2 - d1)
+    var = (s1 * s1 * d1 * (1 - w) + s2 * s2 * d2 * w) / target_days
+    return round(math.sqrt(var) * 100.0, 2)
+
+
+def _dte1_iv(expiries):
+    """ATM IV of the expiry settling on the next trading day; None on days without one (e.g. M/W/F weeklies)."""
+    today = et_now().date()
+    for e in expiries or []:
+        iv = _to_float((e.get("atm") or {}).get("avg_iv"))
+        try:
+            exp_d = pd.to_datetime(e["expiry"], format="%b-%d-%Y").date()
+        except (KeyError, ValueError, TypeError):
+            continue
+        if iv and iv > 0 and np.busday_count(today, exp_d) == 1:
+            # Friday->Monday style: the price carries non-trading days that the trading-day tenor ignores.
+            return {"expiry": e["expiry"], "iv": iv, "weekend": (exp_d - today).days > 1}
+    return None
+
+
+# 1DTE IV Rank: short lookbacks, same-weekday and same-time-of-day comparisons.
+DTE1_MIN_OBS = 5
+DTE1_INTRADAY_WINDOW_MIN = 30
+
+
+def _range_rank(cur, hist):
+    """Classic IV Rank of cur within hist (current included, so 0 = new low, 100 = new high)."""
+    if cur is None or len(hist) < DTE1_MIN_OBS:
+        return None, None, None
+    lo, hi = min(hist + [cur]), max(hist + [cur])
+    return (round((cur - lo) / (hi - lo) * 100.0, 1) if hi > lo else 50.0), lo, hi
+
+
+def get_dte1_stats(ticker=DEFAULT_TICKER, current=None, lookback=30):
+    ticker = _norm_ticker(ticker)
+    now = et_now()
+    today = now.date()
+    start = str(np.busday_offset(today, -int(lookback), roll="backward"))
+    iv = _to_float((current or {}).get("iv"))
+    w0 = now - pd.Timedelta(minutes=DTE1_INTRADAY_WINDOW_MIN)
+    w1 = now + pd.Timedelta(minutes=DTE1_INTRADAY_WINDOW_MIN)
+    lo_b, hi_b = (_bucket(w0), _bucket(w1)) if w0.date() == w1.date() == today else ("00:00", "23:59")
+    with _iv_db_lock:
+        conn = _iv_db_conn()
+        try:
+            closes = conn.execute(
+                "SELECT date, dte1_iv FROM iv_daily WHERE ticker=? AND date>=? AND date<? AND dte1_iv IS NOT NULL",
+                (ticker, start, today.isoformat()),
+            ).fetchall()
+            intraday = [r[0] for r in conn.execute(
+                "SELECT dte1_iv FROM iv_intraday WHERE ticker=? AND date>=? AND date<? AND bucket BETWEEN ? AND ?",
+                (ticker, start, today.isoformat(), lo_b, hi_b),
+            ).fetchall()]
+        except Exception:
+            traceback.print_exc()
+            closes, intraday = [], []
+        finally:
+            conn.close()
+    wd = today.weekday()
+    all_vals = [v for _, v in closes]
+    dow_vals = [v for dt, v in closes if datetime.strptime(dt, "%Y-%m-%d").weekday() == wd]
+    r_all, lo_all, hi_all = _range_rank(iv, all_vals)
+    r_dow, lo_dow, hi_dow = _range_rank(iv, dow_vals)
+    r_in, lo_in, hi_in = _range_rank(iv, intraday)
+    return {
+        "lookback": int(lookback), "min_obs": DTE1_MIN_OBS, "weekday": today.strftime("%a"),
+        "iv": iv, "expiry": (current or {}).get("expiry"), "weekend": bool((current or {}).get("weekend")),
+        "rank": r_all, "n": len(all_vals), "low": lo_all, "high": hi_all,
+        "rank_dow": r_dow, "n_dow": len(dow_vals), "low_dow": lo_dow, "high_dow": hi_dow,
+        "rank_intraday": r_in, "n_intraday": len(intraday), "low_intraday": lo_in, "high_intraday": hi_in,
+        "intraday_window": f"{lo_b}\u2013{hi_b}",
+    }
+
+
+def _earnings_within(ticker, days):
+    """True when the next report (incl. an unconfirmed window) falls within ``days`` calendar days."""
+    try:
+        n = (get_cached_earnings(ticker) or {}).get("next")
+    except Exception:
+        return None
+    if not n:
+        return False
+    today = et_now().date()
+    horizon = (today + pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    return n["event_day_earliest"] <= horizon and n["event_day_latest"] >= today.strftime("%Y-%m-%d")
+
+
+# Realized-vol percentile from daily closes: a stand-in until enough IV history accrues.
+_RV_TTL = 12 * 3600
+_rv_lock = threading.Lock()
+_rv_caches = {}  # ticker -> {"ts", "stats"}
+
+
+def get_rv_stats(ticker=DEFAULT_TICKER, window=20, lookback=252):
+    ticker = _norm_ticker(ticker)
+    with _rv_lock:
+        c = _rv_caches.get(ticker)
+        if c is not None and time.time() - c["ts"] < _RV_TTL:
+            return c["stats"]
+        stats = None
+        try:
+            start = (et_now() - pd.Timedelta(days=int((lookback + window) * 1.6))).strftime("%Y-%m-%d")
+            url = (f"https://api.nasdaq.com/api/quote/{ticker}/historical?assetclass=stocks"
+                   f"&fromdate={start}&limit=9999&todate={et_now():%Y-%m-%d}")
+            resp = requests.get(url, headers=get_headers(), timeout=20)
+            resp.raise_for_status()
+            rows = (((resp.json().get("data") or {}).get("tradesTable") or {}).get("rows")) or []
+            closes = pd.Series(
+                [_to_float(str(r.get("close", "")).replace("$", "").replace(",", "")) for r in reversed(rows)]
+            ).dropna()
+            rv = (np.log(closes).diff().rolling(window).std() * math.sqrt(252) * 100.0).dropna()
+            if len(rv) > window:
+                cur, hist = float(rv.iloc[-1]), rv.iloc[-(lookback + 1):-1].tolist()
+                stats = {"rv20": round(cur, 1), "rv_pct": _pct_rank(cur, hist), "days": len(hist)}
+        except Exception:
+            traceback.print_exc()
+        if stats is None and c is not None:
+            return c["stats"]
+        _rv_caches[ticker] = {"ts": time.time(), "stats": stats}
+        return stats
 
 
 def get_iv_daily_history(ticker=DEFAULT_TICKER, days=60):
@@ -778,6 +1008,8 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
         "dataSource": _ticker.dataSource,
         "timestamp": et_now().strftime("%I:%M %p"),
         "expiries": expiries,
+        "cm_iv": {"cm30": _constant_maturity_iv(expiries, 30), "cm7": _constant_maturity_iv(expiries, 7)},
+        "dte1": _dte1_iv(expiries),
         "gex": _compute_gex(expiries, last_price),
         "charm": _compute_charm(expiries, last_price),
         "wheel": wheel_rows,
@@ -813,33 +1045,49 @@ def _fetch_symbol_quote(symbol, assetclass):
 
 
 def build_spot_payload(ticker=DEFAULT_TICKER):
-    """Return the ticker + SPY intraday spot series bounded to the 9:30-16:00 ET session."""
+    """Ticker + SPY spot series: the 4:00-9:30 ET pre-market before the open, else the 9:30-16:00 session."""
     tk = _get_ticker(ticker)
-    points = _fetch_symbol_chart(tk.ticker, "stocks")
+    raw = _fetch_symbol_chart(tk.ticker, "stocks")
     if tk.prev_busday_close_price is None:  # populate prev close on first spot load
         try:
             tk.get_lastSalePrice()
         except Exception:
             pass
-    spy_points, spy_last, spy_prev = [], None, None
+    spy_raw, spy_last, spy_prev = [], None, None
     try:
-        spy_points = _fetch_symbol_chart("SPY", "etf")
+        spy_raw = _fetch_symbol_chart("SPY", "etf")
         spy_last, spy_prev = _fetch_symbol_quote("SPY", "etf")
     except Exception:
         traceback.print_exc()
-    if spy_last is None and spy_points:
-        spy_last = spy_points[-1][1]
+    if spy_last is None and spy_raw:
+        spy_last = spy_raw[-1][1]
+    pre_start, open_ms, close_ms = _et_premarket_epoch_ms(), _et_open_epoch_ms(), _et_close_epoch_ms()
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+    now_ms = int(now_et.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    premarket = now_et.weekday() < 5 and pre_start <= now_ms < open_ms
+    # After the open, drop pre-market points so the regular session starts clean.
+    lo, hi = (pre_start, open_ms) if premarket else (open_ms, None)
+    keep = lambda pts: [p for p in pts if p[0] >= lo and (hi is None or p[0] < hi)]
+    points, spy_points = keep(raw), keep(spy_raw)
     return {
         "ticker": tk.ticker,
         "points": points,
-        "last": points[-1][1] if points else None,
+        "last": raw[-1][1] if raw else None,
         "prevClose": _to_float(tk.prev_busday_close_price),
-        "sessionStart": _et_open_epoch_ms(),
-        "sessionEnd": _et_close_epoch_ms(),
+        "phase": "pre" if premarket else "regular",
+        "sessionStart": pre_start if premarket else open_ms,
+        "sessionEnd": open_ms if premarket else close_ms,
+        "openAt": open_ms,
         "spy_points": spy_points,
         "spy_last": _to_float(spy_last),
         "spy_prevClose": _to_float(spy_prev),
     }
+
+
+def _et_premarket_epoch_ms():
+    """Today's 4:00 AM ET (pre-market start) as an epoch in Nasdaq's ET-as-UTC convention."""
+    pm = datetime.now(ZoneInfo("America/New_York")).replace(hour=4, minute=0, second=0, microsecond=0)
+    return int(pm.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
 def _et_open_epoch_ms():

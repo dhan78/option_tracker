@@ -115,6 +115,8 @@ body {
 .wheel-controls select, .wheel-controls input { font-size: 12px; }
 .wheel-controls input { width: 48px; }
 .wheel-note { padding: 2px 12px 8px; font-size: 11px; color: #667; }
+.dte1-row { padding: 6px 12px 4px; font-size: 12px; color: #334; }
+.dte1-row .iv-badge { margin-left: 4px; }
 #wheel-table { padding: 0 12px 12px; overflow: auto; max-height: 440px; }
 table.wheel { border-collapse: collapse; width: 100%; font-size: 12px; }
 table.wheel th { position: sticky; top: 0; background: #f4f6f8; padding: 5px 9px; text-align: right; cursor: pointer; white-space: nowrap; border-bottom: 1px solid #dde; user-select: none; }
