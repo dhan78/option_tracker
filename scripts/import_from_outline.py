@@ -124,9 +124,10 @@ def extract_content(body: str) -> str:
     b = body.replace("\r", "")
     b = re.sub(r"\n---\s*$", "", b)
     b = b.strip()
-    fence = re.match(r"^(`{3,})[^\n]*\n(.*?)\n\1$", b, re.S)
+    # Outline stores an empty file as "```lang\n```" (no inner newline).
+    fence = re.match(r"^(`{3,})[^\n]*\n(?:(.*?)\n)?\1$", b, re.S)
     if fence:
-        return fence.group(2)
+        return fence.group(2) or ""
     return b
 
 
@@ -171,7 +172,7 @@ def write_sections(text: str, written: set[str]) -> int:
             continue
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content if content.endswith("\n") else content + "\n")
+            fh.write(content if not content or content.endswith("\n") else content + "\n")
         print(f"wrote: {os.path.join(OUT, rel)}")
     return count
 

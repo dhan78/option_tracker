@@ -810,7 +810,11 @@ function updateCharm(payload) {
 state.wheel = { rows: [], sortKey: "ann_roc", sortDir: -1, side: "all", minPop: 0, minDte: 1, maxDte: 2, hideEarn: false, expiry: "next" };
 const WHEEL_COLS = [
   ["side", "Side"], ["expiry", "Expiry"], ["strike", "Strike"], ["dte", "DTE"],
-  ["delta", "Δ"], ["pop", "PoP%"], ["pot", "PoT%"], ["bid", "Bid"], ["ann_roc", "Ann ROC%"],
+  ["delta", "Δ"], ["pop", "PoP%"], ["pot", "PoT%"],
+  ["gamma", "Γ", "Gamma: change in delta per $1 move in spot (per share)"],
+  ["theta", "Θ $/d", "Theta: time decay the seller earns per contract per day"],
+  ["vega", "Vega $/pt", "Vega: change in option price per contract per 1 IV point (seller loses when IV rises)"],
+  ["bid", "Bid"], ["ann_roc", "Ann ROC%"],
   ["breakeven", "Breakeven"], ["cushion", "Cushion%"],
 ];
 
@@ -874,14 +878,15 @@ function renderWheel() {
   const w = state.wheel;
   const arrow = (k) => (k === w.sortKey ? (w.sortDir < 0 ? " ▾" : " ▴") : "");
   let h = '<table class="wheel"><thead><tr>';
-  WHEEL_COLS.forEach(([k, l]) => { h += `<th data-k="${k}" class="w-sort">${l}${arrow(k)}</th>`; });
+  WHEEL_COLS.forEach(([k, l, t]) => { h += `<th data-k="${k}" class="w-sort"${t ? ` title="${t}"` : ""}>${l}${arrow(k)}</th>`; });
   h += "</tr></thead><tbody>";
   rows.forEach((r) => {
     const ef = earnFlag(r.expiry);
     const earn = earnIcon(ef) ? ` <span class="w-earn" title="${ef === "event" ? "earnings expiry: first to settle after the report" : "earnings expiry only if the unconfirmed date lands early"}">${earnIcon(ef)}</span>` : "";
     h += `<tr class="${wheelRowClass(r)}">` +
       `<td>${r.side}</td><td>${r.expiry}${earn}</td><td>${fmt(r.strike, 1)}</td><td>${r.dte}</td>` +
-      `<td>${fmt(r.delta, 2)}</td><td>${fmt(r.pop, 0)}</td><td>${fmt(r.pot, 0)}</td><td>${fmt(r.bid, 2)}</td>` +
+      `<td>${fmt(r.delta, 2)}</td><td>${fmt(r.pop, 0)}</td><td>${fmt(r.pot, 0)}</td>` +
+      `<td>${fmt(r.gamma, 3)}</td><td>${fmt(r.theta, 2)}</td><td>${fmt(r.vega, 2)}</td><td>${fmt(r.bid, 2)}</td>` +
       `<td><b>${fmt(r.ann_roc, 0)}</b></td><td>${fmt(r.breakeven, 2)}</td>` +
       `<td>${fmt(r.cushion, 1)}${r.beyond_move ? ' <span class="w-out" title="beyond 2σ expected move">⚠</span>' : ""}</td></tr>`;
   });

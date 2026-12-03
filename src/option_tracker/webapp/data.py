@@ -685,10 +685,17 @@ def _wheel_candidates(g, expirydt, spot, prev_spot, lower_2sigma, upper_2sigma):
         cap_today = K if put else spot
         cap_prev = K if put else (prev_spot if (prev_spot and prev_spot > 0) else spot)
         pot = _prob_touch(spot, K, T, iv, r)
+        nd1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi)
+        d2 = d1 - vs
+        carry = r * K * math.exp(-r * T) * (_ncdf(-d2) if put else -_ncdf(d2))
+        theta_day = (-spot * nd1 * iv / (2 * math.sqrt(T)) + carry) / 365.0  # per share, long-option sign
         rows.append({
             "side": "CSP" if put else "CC", "expiry": expirydt, "strike": K, "dte": dte,
             "delta": round(adelta, 3), "pop": round((1 - adelta) * 100, 1),
             "pot": round(pot * 100, 1) if pot is not None else None,
+            "gamma": round(nd1 / (spot * vs), 4),
+            "theta": round(-theta_day * 100, 2),  # $/day per contract earned by the seller
+            "vega": round(spot * nd1 * math.sqrt(T), 2),  # $ per contract per 1 IV point
             "bid": round(bid, 2),
             "ann_roc": _annual(bid, cap_today, cal_days),
             "ann_roc_mark": _annual(mark, cap_today, cal_days),
