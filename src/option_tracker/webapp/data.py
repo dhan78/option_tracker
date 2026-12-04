@@ -435,7 +435,7 @@ def get_rv_stats(ticker=DEFAULT_TICKER, window=20, lookback=252):
         c = _rv_caches.get(ticker)
         if c is not None and time.time() - c["ts"] < _RV_TTL:
             return c["stats"]
-        stats = None
+        stats, series = None, None
         try:
             start = (et_now() - pd.Timedelta(days=int((lookback + window) * 1.6))).strftime("%Y-%m-%d")
             url = (f"https://api.nasdaq.com/api/quote/{ticker}/historical?assetclass=stocks"
@@ -443,19 +443,53 @@ def get_rv_stats(ticker=DEFAULT_TICKER, window=20, lookback=252):
             resp = requests.get(url, headers=get_headers(), timeout=20)
             resp.raise_for_status()
             rows = (((resp.json().get("data") or {}).get("tradesTable") or {}).get("rows")) or []
-            closes = pd.Series(
-                [_to_float(str(r.get("close", "")).replace("$", "").replace(",", "")) for r in reversed(rows)]
-            ).dropna()
+            closes = pd.Series({
+                pd.to_datetime(r.get("date"), format="%m/%d/%Y").strftime("%Y-%m-%d"):
+                    _to_float(str(r.get("close", "")).replace("$", "").replace(",", ""))
+                for r in reversed(rows) if r.get("date")
+            }).dropna()
             rv = (np.log(closes).diff().rolling(window).std() * math.sqrt(252) * 100.0).dropna()
             if len(rv) > window:
                 cur, hist = float(rv.iloc[-1]), rv.iloc[-(lookback + 1):-1].tolist()
-                stats = {"rv20": round(cur, 1), "rv_pct": _pct_rank(cur, hist), "days": len(hist)}
+                stats = {"rv20": round(cur, 1), "rv_pct": _pct_rank(cur, hist), "days": len(hist),
+                         "rv_q": [round(float(v), 1) for v in np.percentile(hist, [0, 25, 50, 75, 100])]}
+                series = {k: round(float(v), 1) for k, v in rv.tail(lookback).items()}
         except Exception:
             traceback.print_exc()
         if stats is None and c is not None:
             return c["stats"]
-        _rv_caches[ticker] = {"ts": time.time(), "stats": stats}
+        _rv_caches[ticker] = {"ts": time.time(), "stats": stats, "series": series}
         return stats
+
+
+def get_iv_rv_history(ticker=DEFAULT_TICKER, days=252):
+    """Prior-day 30d constant-maturity IV vs 20d RV pairs for the IV/RV sparkline."""
+    ticker = _norm_ticker(ticker)
+    get_rv_stats(ticker)
+    with _rv_lock:
+        rv = dict((_rv_caches.get(ticker) or {}).get("series") or {})
+    today = et_now().strftime("%Y-%m-%d")
+    with _iv_db_lock:
+        conn = _iv_db_conn()
+        try:
+            rows = conn.execute(
+                "SELECT date, cm30_close FROM iv_daily WHERE ticker=? AND date<? AND cm30_close IS NOT NULL "
+                "ORDER BY date DESC LIMIT ?", (ticker, today, days),
+            ).fetchall()
+        except Exception:
+            traceback.print_exc()
+            rows = []
+        finally:
+            conn.close()
+    out = []
+    for day, iv in reversed(rows):
+        r = rv.get(day)
+        if not r or iv is None:
+            continue
+        y, mo, dd = (int(x) for x in day.split("-"))
+        t = datetime(y, mo, dd, 16, 0, tzinfo=timezone.utc).timestamp() * 1000.0  # 4pm ET as UTC ms
+        out.append({"t": t, "iv": round(iv, 1), "rv": r, "ratio": round(iv / r, 3)})
+    return out
 
 
 def get_iv_daily_history(ticker=DEFAULT_TICKER, days=60):

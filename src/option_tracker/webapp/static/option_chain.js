@@ -107,7 +107,31 @@ function sigmaLines(exp) {
       label: { text: `-2σ $${fmt(exp.lower_2sigma)}`, rotation: 0, y: -2, style: { color: "#000", fontSize: "11px", fontWeight: "bold", textOutline: "2px #fff" } },
     });
   }
+  const rvb = rvSigmaBand(exp);
+  if (rvb) {
+    const rvLine = (v, sign) => ({
+      value: v, color: "rgba(230,120,0,0.45)", dashStyle: "ShortDot", width: 1, zIndex: 3,
+      label: { text: `RV ${sign}2σ $${fmt(v)}`, rotation: 0, y: 12, style: { color: "#b26a00", fontSize: "9px", textOutline: "2px #fff" } },
+    });
+    lines.push(rvLine(rvb.hi, "+"), rvLine(rvb.lo, "-"));
+  }
   return lines;
+}
+
+// Same 2σ formula as the IV lines but with 20d realized vol: S · RV · √(bd/252) · 2.
+function rvSigmaBand(exp) {
+  const rv = state.ivStats && state.ivStats.rv && state.ivStats.rv.rv20;
+  const S = window.__lastPrice;
+  if (!rv || S == null || !exp.bus_days) return null;
+  const move = S * (rv / 100) * Math.sqrt(exp.bus_days / 252) * 2;
+  return { lo: S - move, hi: S + move };
+}
+
+function refreshSigmaLines() {
+  state.charts.forEach((pair, expiry) => {
+    const exp = state.byExpiry.get(expiry);
+    if (pair.left && exp) pair.left.xAxis[0].update({ plotLines: leftPlotLines(exp) }, true);
+  });
 }
 
 // Blue highlight line for a strike selected from the IV surface.
@@ -413,6 +437,12 @@ function emBadge() {
   el.textContent = `↔ Exp move ±$${fmt(m.em, 1)} (${fmt(m.lo, 0)}–${fmt(m.hi, 0)})`;
 }
 
+function ivRvTag(x, long) {
+  if (x < 0.9) return long ? "IV below RV: premium underpays recent moves" : "IV < RV";
+  if (x > 1.1) return long ? "IV above RV: premium rich vs recent moves" : "IV > RV";
+  return "IV ≈ RV";
+}
+
 // Badge: 30-day constant-maturity IV and its percentile; RV percentile stands in until 60+ daily closes exist.
 function ivBadge() {
   const el = document.getElementById("iv-badge");
@@ -421,6 +451,7 @@ function ivBadge() {
   const st = state.ivStats || {};
   const cm30 = st.cm30 != null ? st.cm30 : null;
   if (cur == null && cm30 == null) { el.textContent = ""; return; }
+  const ivRv = cm30 != null && st.rv && st.rv.rv20 > 0 ? cm30 / st.rv.rv20 : null;
   let level = null, text;
   if (cm30 != null) {
     text = `σ 30d IV ${fmt(cm30, 1)}%`;
@@ -435,6 +466,7 @@ function ivBadge() {
       }
     }
     if (st.earn30_today) text += " · \u26a1 incl. earnings";
+    if (ivRv != null) text += ` · IV/RV ${fmt(ivRv, 2)} (${ivRvTag(ivRv)})`;
   } else {
     text = `σ IV ${fmt(cur, 1)}% (front)`;
   }
@@ -445,12 +477,78 @@ function ivBadge() {
     `7d constant-maturity ATM IV: ${fmt(st.cm7, 1)}%` + (st.ivp7 != null ? ` · percentile ${fmt(st.ivp7, 0)}` : "") + (st.earn7_today ? " \u26a1 incl. earnings" : ""),
     `Front-expiry ATM IV: ${fmt(cur, 1)}%`,
     st.rv ? `20d realized vol: ${fmt(st.rv.rv20, 1)}% · percentile ${fmt(st.rv.rv_pct, 0)} over ${st.rv.days}d` : "",
+    ivRv != null ? `IV/RV (30d IV ÷ 20d RV): ${fmt(ivRv, 2)} — ${ivRvTag(ivRv, true)}; sellers usually want > 1.1` : "",
     st.peak_median != null ? `Median daily front-IV peak: ${fmt(st.peak_median, 0)}%` : "",
   ].filter(Boolean).join("\n");
   el.className = cls;
   el.title = tip;
   el.textContent = text;
 }
+
+// IV/RV sparkline (daily history + live point, green = IV above RV) and a past-year RV20 box plot.
+function ivRvWidget() {
+  const st = state.ivStats || {};
+  const rv = st.rv || {};
+  const live = st.cm30 != null && rv.rv20 > 0 ? { t: etAsUtcMs(), iv: st.cm30, rv: rv.rv20, ratio: st.cm30 / rv.rv20 } : null;
+  const pts = (state.ivRv || []).concat(live ? [live] : []);
+  const spark = document.getElementById("ivrv-spark");
+  if (spark && pts.length) {
+    const data = pts.map((p) => ({ x: p.t, y: +p.ratio.toFixed(3), iv: p.iv, rv: p.rv }));
+    const ys = data.map((p) => p.y);
+    const yMin = Math.min(0.8, ...ys) - 0.05, yMax = Math.max(1.2, ...ys) + 0.05;
+    if (!state.ivRvChart) {
+      state.ivRvChart = Highcharts.chart(spark, {
+        chart: { type: "area", backgroundColor: "transparent", margin: [2, 2, 2, 2], height: 30, width: 150, animation: false },
+        title: { text: null }, credits: { enabled: false }, legend: { enabled: false }, exporting: { enabled: false },
+        xAxis: { type: "datetime", visible: false },
+        yAxis: { visible: true, title: null, labels: { enabled: false }, gridLineWidth: 0, min: yMin, max: yMax,
+          plotLines: [{ value: 1, color: "#999", dashStyle: "Dash", width: 1, zIndex: 3 }] },
+        tooltip: { outside: true, useHTML: true, headerFormat: "", pointFormatter() {
+          return `<b>${Highcharts.dateFormat("%b %e", this.x)}</b><br/>30d IV ${fmt(this.iv, 1)}% · RV20 ${fmt(this.rv, 1)}%<br/>IV/RV <b>${fmt(this.y, 2)}</b> (${ivRvTag(this.y)})`;
+        } },
+        plotOptions: { area: { threshold: 1, lineWidth: 1.5, fillOpacity: 0.25, marker: { enabled: false, radius: 2 },
+          color: "rgb(26,127,55)", negativeColor: "rgb(180,4,38)" } },
+        series: [{ data }],
+      });
+    } else {
+      state.ivRvChart.yAxis[0].update({ min: yMin, max: yMax }, false);
+      state.ivRvChart.series[0].setData(data, false);
+      state.ivRvChart.redraw();
+    }
+    const last = state.ivRvChart.series[0].points.slice(-1)[0];
+    if (last) last.update({ marker: { enabled: true, radius: 3 } }, true, false);
+    spark.title = `IV/RV history: ${pts.length} day(s) of 30d IV vs 20d RV — above the dashed 1.0 line = premium rich, below = premium underpays`;
+  }
+  const box = document.getElementById("ivrv-box");
+  if (box) box.innerHTML = rv.rv_q && st.cm30 != null ? rvBoxSvg(rv.rv_q, rv.rv20, st.cm30) : "";
+}
+
+// Horizontal box of the past-year RV20 distribution with today's 30d IV (orange) and RV20 (black) marked.
+function rvBoxSvg(q, rvNow, ivNow) {
+  const W = 150, H = 30, pad = 6;
+  const lo = Math.min(q[0], rvNow, ivNow), hi = Math.max(q[4], rvNow, ivNow);
+  const x = (v) => pad + ((v - lo) / ((hi - lo) || 1)) * (W - 2 * pad);
+  const mid = 13;
+  const tri = (v, up, col) => {
+    const cx = x(v), y0 = up ? mid + 6 : mid - 6, y1 = up ? mid + 12 : mid - 12;
+    return `<polygon points="${cx},${y0} ${cx - 4},${y1} ${cx + 4},${y1}" fill="${col}"/>`;
+  };
+  const tip = `Past-year 20d RV: min ${fmt(q[0], 0)} · 25% ${fmt(q[1], 0)} · median ${fmt(q[2], 0)} · 75% ${fmt(q[3], 0)} · max ${fmt(q[4], 0)}\n` +
+    `▼ RV20 now ${fmt(rvNow, 1)}%   ▲ 30d IV now ${fmt(ivNow, 1)}%\nIV inside or below the box = options price less movement than TSLA usually delivers`;
+  return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"><title>${tip}</title>` +
+    `<line x1="${x(q[0])}" y1="${mid}" x2="${x(q[4])}" y2="${mid}" stroke="#999"/>` +
+    `<line x1="${x(q[0])}" y1="${mid - 3}" x2="${x(q[0])}" y2="${mid + 3}" stroke="#999"/>` +
+    `<line x1="${x(q[4])}" y1="${mid - 3}" x2="${x(q[4])}" y2="${mid + 3}" stroke="#999"/>` +
+    `<rect x="${x(q[1])}" y="${mid - 5}" width="${Math.max(1, x(q[3]) - x(q[1]))}" height="10" fill="#e8ecf5" stroke="#8a94a8"/>` +
+    `<line x1="${x(q[2])}" y1="${mid - 5}" x2="${x(q[2])}" y2="${mid + 5}" stroke="#44506a" stroke-width="1.5"/>` +
+    tri(rvNow, false, "#222") + tri(ivNow, true, "rgb(230,120,0)") + `</svg>`;
+}
+
+// The mini charts sit inside a <summary>; keep clicks on them from toggling the panel.
+["ivrv-spark", "ivrv-box"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("click", (e) => e.preventDefault());
+});
 
 // 1DTE IV Rank: colour follows the same-weekday rank (normalises Fri->Mon weekend decay) when available.
 state.ivLookback = 30;
@@ -1208,11 +1306,16 @@ async function applyBlend() {
     updateGex({ gex: d.gex });
     updateCharm({ gex: d.gex, charm: d.charm });
     if (d.pin_history) { state.pinHistory = d.pin_history; updatePinHistory(); } // server-persisted
+    const prevRv = state.ivStats && state.ivStats.rv ? state.ivStats.rv.rv20 : null;
     if (d.iv_stats) state.ivStats = d.iv_stats;
+    // Expiry charts are built before RV first arrives, so redraw their 2σ lines once it does.
+    if (state.ivStats && state.ivStats.rv && state.ivStats.rv.rv20 !== prevRv) refreshSigmaLines();
     if (d.iv_daily) state.ivDaily = d.iv_daily;
+    if (d.iv_rv) state.ivRv = d.iv_rv;
     state.dte1 = d.dte1 || null;
     updateIvHistory();
     ivBadge();
+    ivRvWidget();
     dte1Badge();
   } catch (e) { /* keep last view on transient failure */ }
 }

@@ -33,6 +33,7 @@ from option_tracker.webapp.data import (
     record_iv_daily,
     get_iv_stats,
     get_iv_daily_history,
+    get_iv_rv_history,
     get_tracked_tickers,
     get_cached_earnings,
     _earnings_within,
@@ -189,6 +190,7 @@ def api_gex(k: float = Query(0.0, ge=0.0, le=2.0), ticker: str = Query(DEFAULT_T
             "iv_stats": get_iv_stats(atm_iv, ticker, cm30=(payload.get("cm_iv") or {}).get("cm30"),
                                      cm7=(payload.get("cm_iv") or {}).get("cm7")),
             "iv_daily": get_iv_daily_history(ticker),
+            "iv_rv": get_iv_rv_history(ticker),
             "dte1": get_dte1_stats(ticker, payload.get("dte1"), iv_lb),
         }
     except Exception as exc:
