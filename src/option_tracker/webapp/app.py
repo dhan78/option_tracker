@@ -12,13 +12,12 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import orjson
-import requests
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
-from option_tracker.utils.pc_utils import get_headers
+from option_tracker.utils.pc_utils import get_headers, http_get
 from option_tracker.webapp.data import (
     build_option_chain_payload,
     build_leap_payload,
@@ -273,7 +272,7 @@ def api_leap_drilldown(url: str = Query(...)):
     if not url.startswith("https://app.quotemedia.com/"):
         raise HTTPException(status_code=400, detail="Unsupported drill-down URL.")
     try:
-        resp = requests.get(url, headers=get_headers(), timeout=15)
+        resp = http_get(url, headers=get_headers(), timeout=15)
         resp.raise_for_status()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Drill-down fetch failed: {exc}")

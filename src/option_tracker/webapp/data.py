@@ -22,12 +22,12 @@ import sqlite3
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-import requests
 
 from option_tracker.utils.pc_utils import (
     Ticker,
@@ -35,6 +35,7 @@ from option_tracker.utils.pc_utils import (
     db,
     get_risk_free_rate,
     get_headers,
+    http_get,
     et_now,
 )
 
@@ -42,6 +43,9 @@ from option_tracker.utils.pc_utils import (
 # Default ticker + validator. The symbol is threaded through every request so that
 # separate browser tabs (e.g. TSLA and SPCX) stay fully independent server-side.
 DEFAULT_TICKER = "TSLA"
+
+# Long-lived so its threads keep their pooled HTTP sessions between refreshes.
+_prefetch_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nasdaq-prefetch")
 
 
 def _norm_ticker(t):
@@ -426,7 +430,8 @@ def _earnings_within(ticker, days):
 # Realized-vol percentile from daily closes: a stand-in until enough IV history accrues.
 _RV_TTL = 12 * 3600
 _rv_lock = threading.Lock()
-_rv_caches = {}  # ticker -> {"ts", "stats"}
+_rv_caches = {}  # ticker -> {"ts", "stats", "series", "ewma_series"}
+EWMA_LAMBDA = 0.94  # RiskMetrics daily decay: ~11-day half-life, no cliff when a shock leaves a fixed window
 
 
 def get_rv_stats(ticker=DEFAULT_TICKER, window=20, lookback=252):
@@ -435,12 +440,12 @@ def get_rv_stats(ticker=DEFAULT_TICKER, window=20, lookback=252):
         c = _rv_caches.get(ticker)
         if c is not None and time.time() - c["ts"] < _RV_TTL:
             return c["stats"]
-        stats, series = None, None
+        stats, series, ewma_series = None, None, None
         try:
             start = (et_now() - pd.Timedelta(days=int((lookback + window) * 1.6))).strftime("%Y-%m-%d")
             url = (f"https://api.nasdaq.com/api/quote/{ticker}/historical?assetclass=stocks"
                    f"&fromdate={start}&limit=9999&todate={et_now():%Y-%m-%d}")
-            resp = requests.get(url, headers=get_headers(), timeout=20)
+            resp = http_get(url, headers=get_headers(), timeout=20)
             resp.raise_for_status()
             rows = (((resp.json().get("data") or {}).get("tradesTable") or {}).get("rows")) or []
             closes = pd.Series({
@@ -448,26 +453,32 @@ def get_rv_stats(ticker=DEFAULT_TICKER, window=20, lookback=252):
                     _to_float(str(r.get("close", "")).replace("$", "").replace(",", ""))
                 for r in reversed(rows) if r.get("date")
             }).dropna()
-            rv = (np.log(closes).diff().rolling(window).std() * math.sqrt(252) * 100.0).dropna()
+            rets = np.log(closes).diff()
+            rv = (rets.rolling(window).std() * math.sqrt(252) * 100.0).dropna()
+            ewma = (np.sqrt(rets.dropna().pow(2).ewm(alpha=1 - EWMA_LAMBDA, adjust=False).mean()) * math.sqrt(252) * 100.0)
             if len(rv) > window:
                 cur, hist = float(rv.iloc[-1]), rv.iloc[-(lookback + 1):-1].tolist()
                 stats = {"rv20": round(cur, 1), "rv_pct": _pct_rank(cur, hist), "days": len(hist),
-                         "rv_q": [round(float(v), 1) for v in np.percentile(hist, [0, 25, 50, 75, 100])]}
+                         "rv_q": [round(float(v), 1) for v in np.percentile(hist, [0, 25, 50, 75, 100])],
+                         "ewma": round(float(ewma.iloc[-1]), 1), "ewma_lambda": EWMA_LAMBDA}
                 series = {k: round(float(v), 1) for k, v in rv.tail(lookback).items()}
+                ewma_series = {k: round(float(v), 1) for k, v in ewma.tail(lookback).items()}
         except Exception:
             traceback.print_exc()
         if stats is None and c is not None:
             return c["stats"]
-        _rv_caches[ticker] = {"ts": time.time(), "stats": stats, "series": series}
+        _rv_caches[ticker] = {"ts": time.time(), "stats": stats, "series": series, "ewma_series": ewma_series}
         return stats
 
 
 def get_iv_rv_history(ticker=DEFAULT_TICKER, days=252):
-    """Prior-day 30d constant-maturity IV vs 20d RV pairs for the IV/RV sparkline."""
+    """Prior-day 30d constant-maturity IV vs RV pairs (20d and EWMA) for the IV/RV sparkline."""
     ticker = _norm_ticker(ticker)
     get_rv_stats(ticker)
     with _rv_lock:
-        rv = dict((_rv_caches.get(ticker) or {}).get("series") or {})
+        cache = _rv_caches.get(ticker) or {}
+        rv = dict(cache.get("series") or {})
+        ew = dict(cache.get("ewma_series") or {})
     today = et_now().strftime("%Y-%m-%d")
     with _iv_db_lock:
         conn = _iv_db_conn()
@@ -488,7 +499,7 @@ def get_iv_rv_history(ticker=DEFAULT_TICKER, days=252):
             continue
         y, mo, dd = (int(x) for x in day.split("-"))
         t = datetime(y, mo, dd, 16, 0, tzinfo=timezone.utc).timestamp() * 1000.0  # 4pm ET as UTC ms
-        out.append({"t": t, "iv": round(iv, 1), "rv": r, "ratio": round(iv / r, 3)})
+        out.append({"t": t, "iv": round(iv, 1), "rv": r, "ewma": ew.get(day), "ratio": round(iv / r, 3)})
     return out
 
 
@@ -649,6 +660,19 @@ def _prob_touch(S, H, T, sigma, r):
     p = _ncdf((x + nu * T) / vs) if H > S else _ncdf((-x - nu * T) / vs)
     p += (H / S) ** (2 * nu / (sigma * sigma)) * (_ncdf((x - nu * T) / vs) if H > S else _ncdf((-x + nu * T) / vs))
     return min(max(p, 0.0), 1.0)
+
+
+def _tenor_bus_days(expiry_date):
+    """Trading days to the expiry's 4pm close, counting only what's left of today's session (0 once it has passed)."""
+    now = et_now()
+    today = now.date()
+    left_today = 0.0
+    if np.is_busday(today):
+        session_open = now.replace(hour=9, minute=30, second=0, microsecond=0)
+        session_close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+        left_today = min(max((session_close - max(now, session_open)).total_seconds() / 23400.0, 0.0), 1.0)
+    later = float(np.busday_count(np.datetime64(today) + 1, np.datetime64(expiry_date) + 1))
+    return left_today + max(later, 0.0)
 
 
 def _expiry_walls(g, spot, bus_days):
@@ -918,9 +942,11 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
     _iv_state = _iv_states.setdefault(
         _ticker.ticker, {"price": None, "date": None, "strike_hash": None, "by_expiry": {}}
     )
-    _ticker.get_lastSalePrice()
+    # Spot quote and option chain are independent requests: fetch them concurrently.
+    price_job = _prefetch_pool.submit(_ticker.get_lastSalePrice)
+    df = _ticker.oic_api_call(before_process=price_job.result)
+    price_job.result()
     last_price = _ticker.lastSalePrice
-    df = _ticker.oic_api_call()
     if df is None or df.empty:
         raise RuntimeError("No option-chain data returned from Nasdaq.")
 
@@ -959,6 +985,8 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
 
         atm = None
         upper_2sigma = lower_2sigma = bus_days = move = prob = None
+        # Tenor that doesn't depend on IV: same-day expiries often have no solvable ATM IV late in the day.
+        tenor_bd = _tenor_bus_days(pd.to_datetime(expirydt, format="%b-%d-%Y").date())
         if "c_IV_%" in g.columns and g["c_IV_%"].notna().any():
             atm_idx = (g["strike"] - last_price).abs().idxmin()
             atm_strike = _to_float(g.loc[atm_idx, "strike"])
@@ -979,6 +1007,7 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
             if avg_iv is not None:
                 # One total volatility (σ√T) on the trading-day tenor drives BOTH the
                 # 2σ move and the probability, so 3σ stays consistent with 2σ.
+                # Must match the IV solver's tenor (pc_utils): IV×√T then equals the price-implied move.
                 expiry_close = pd.to_datetime(expirydt, format="%b-%d-%Y").replace(hour=16)
                 bus_days = max(float(np.busday_count(et_now().date(), expiry_close.date())), 0.25)
                 cal_days = max((expiry_close - et_now()).total_seconds() / 86400.0, 0.01)
@@ -1024,6 +1053,7 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
             "upper_2sigma": _to_float(upper_2sigma),
             "lower_2sigma": _to_float(lower_2sigma),
             "bus_days": _to_float(bus_days),
+            "tenor_bus_days": _to_float(tenor_bd),
             "move": _to_float(move),
             "prob": prob,
             "call_wall": _to_float(_ew_cw),
@@ -1060,7 +1090,7 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
 def _fetch_symbol_chart(symbol, assetclass):
     """Intraday [epoch_ms, price] points from the Nasdaq chart endpoint."""
     url = f"https://api.nasdaq.com/api/quote/{symbol}/chart?assetclass={assetclass}"
-    resp = requests.get(url, headers=get_headers(), timeout=15)
+    resp = http_get(url, headers=get_headers(), timeout=15)
     resp.raise_for_status()
     chart = (resp.json().get("data") or {}).get("chart") or []
     return [[int(p["x"]), _to_float(p["y"])] for p in chart if p.get("y") is not None]
@@ -1069,7 +1099,7 @@ def _fetch_symbol_chart(symbol, assetclass):
 def _fetch_symbol_quote(symbol, assetclass):
     """Return (last_price, prev_close) from the Nasdaq info endpoint."""
     url = f"https://api.nasdaq.com/api/quote/{symbol}/info?assetclass={assetclass}"
-    resp = requests.get(url, headers=get_headers(), timeout=15)
+    resp = http_get(url, headers=get_headers(), timeout=15)
     resp.raise_for_status()
     d = (resp.json().get("data") or {}).get("primaryData") or {}
     last = prev = None
@@ -1170,7 +1200,7 @@ _earn_caches = {}  # ticker -> {"ts", "payload"}
 
 
 def _nasdaq_json(path):
-    resp = requests.get(f"https://api.nasdaq.com/api/{path}", headers=get_headers(), timeout=15)
+    resp = http_get(f"https://api.nasdaq.com/api/{path}", headers=get_headers(), timeout=15)
     resp.raise_for_status()
     return resp.json().get("data") or {}
 

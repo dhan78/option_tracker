@@ -8,9 +8,11 @@ import socket
 import hashlib
 import pathlib
 import sqlite3
+import threading
 import traceback
 from enum import Enum, auto
 from datetime import datetime, timedelta
+from http.cookiejar import DefaultCookiePolicy
 from zoneinfo import ZoneInfo
 import dateutil.parser as dparse
 
@@ -158,6 +160,19 @@ def get_headers():
     return {'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.'+ str(random.random())+' Safari/537.36'}
 
 
+_http_local = threading.local()
+
+
+def http_get(url, **kwargs):
+    """requests.get over a per-thread pooled Session: keeps TLS/proxy connections alive (~0.5s saved per call)."""
+    s = getattr(_http_local, "session", None)
+    if s is None:
+        s = _http_local.session = requests.Session()
+        s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # stay stateless like bare requests.get
+    kwargs.setdefault("headers", get_headers())
+    return s.get(url, **kwargs)
+
+
 def et_now():
     """Current ET wall-clock as a naive datetime, independent of the host timezone."""
     return datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
@@ -182,7 +197,7 @@ def _fetch_treasury_curve():
     url = (f'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/'
            f'daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve'
            f'&field_tdr_date_value={year}&page&_format=csv')
-    resp = requests.get(url, headers=get_headers(), timeout=10)
+    resp = http_get(url, headers=get_headers(), timeout=10)
     resp.raise_for_status()
     df = pd.read_csv(StringIO(resp.text))
     df['Date'] = pd.to_datetime(df['Date'])
@@ -427,7 +442,7 @@ class Ticker():
     def get_lastSalePrice(self): #Realtime price
         url = f'https://api.nasdaq.com/api/quote/{self.ticker}/info?assetclass=stocks'
         # url = 'https://api.nasdaq.com/api/quote/TSLA/realtime-trades?&limit=10&fromTime=00:00'
-        response = requests.get(url, headers=get_headers())
+        response = http_get(url, headers=get_headers())
         lastSalePrice = response.json()['data']['primaryData']['lastSalePrice']
         netChange = response.json()['data']['primaryData']['netChange']
         self.marketStatus = response.json()['data']['marketStatus']
@@ -446,12 +461,12 @@ class Ticker():
     def get_prevBusDay(self):
         try:
             url = f'https://api.nasdaq.com/api/quote/{self.ticker}/historical?assetclass=stocks&fromdate={prev_friday_yyyy_mm_dd}&limit=1&todate={run_dt_yyyy_mm_dd}'
-            response = requests.get(url, headers=get_headers())
+            response = http_get(url, headers=get_headers())
             lastBusDay = response.json()['data']['tradesTable']['rows'][0]['date']
             self.lastBusDay_yyyy_mm_dd = pd.to_datetime(lastBusDay).strftime('%Y-%m-%d')
         except Exception as e:
             url = f'https://api.nasdaq.com/api/quote/{self.ticker}/info?assetclass=stocks'
-            response = requests.get(url, headers=get_headers())
+            response = http_get(url, headers=get_headers())
             self.lastBusDay_yyyy_mm_dd = pd.to_datetime(response.json()['data']['secondaryData']['lastTradeTimestamp'].split('ON')[1]).strftime(
                 '%Y-%m-%d')
 
@@ -613,7 +628,7 @@ class Ticker():
 
 # prev_bus_day_closing price: https://api.nasdaq.com/api/quote/TSLA/historical?assetclass=stocks&fromdate=2021-06-06&limit=1&todate=2021-07-06
 
-    def oic_api_call(self):
+    def oic_api_call(self, before_process=None):
         now = et_now()
         load_dt = now.strftime('%Y-%m-%d')
         # Recomputed per call so a long-running server keeps rolling the 6-week window.
@@ -621,7 +636,9 @@ class Ticker():
 
         # limit caps ROWS across all expiries; 100 silently dropped later expiries.
         url = f'https://api.nasdaq.com/api/quote/{self.ticker}/option-chain?assetclass=stocks&limit=1000&fromdate={load_dt}&todate={weekly_expiry_end}&excode=oprac&callput=callput&money=at&type=all'
-        response = requests.get(url, headers=get_headers(), timeout=30)
+        response = http_get(url, headers=get_headers(), timeout=30)
+        if before_process:  # e.g. wait for a concurrent spot-price fetch: marketStatus/lastSalePrice are read below
+            before_process()
         # Nasdaq returns data.table = null after hours / when throttled; guard the
         # whole path so a missing table degrades to "no data" instead of crashing.
         payload = response.json() if response.content else None
@@ -664,7 +681,7 @@ class Nasdaq_Leap():
 
     def get_nasdaq_leap_option_chain(self):
         url = 'https://api.nasdaq.com/api/quote/TSLA/option-chain?assetclass=stocks&limit=6000&fromdate=all&todate=all&excode=oprac&callput=call&money=out&type=all'
-        res = requests.get(url, headers=get_headers())
+        res = http_get(url, headers=get_headers())
         df = pd.DataFrame(json.loads(res.text)['data']['table']['rows'])
 
         df['expirygroup']=df['expirygroup'].replace('',np.nan)
