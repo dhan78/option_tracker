@@ -111,7 +111,7 @@ function sigmaLines(exp) {
   if (rvb) {
     const rvLine = (v, sign) => ({
       value: v, color: "rgba(230,120,0,0.45)", dashStyle: "ShortDot", width: 1, zIndex: 3,
-      label: { text: `RV ${sign}2σ $${fmt(v)}`, rotation: 0, y: 12, style: { color: "#b26a00", fontSize: "9px", textOutline: "2px #fff" } },
+      label: { text: `RV ${sign}2σ $${fmt(v)}`, rotation: 0, y: 12, style: { color: "#6b3f00", fontSize: "9px", textOutline: "2px #fff" } },
     });
     lines.push(rvLine(rvb.hi, "+"), rvLine(rvb.lo, "-"));
   }
@@ -1910,19 +1910,19 @@ function buildSpotChart(payload) {
   state.spotPhase = payload.phase;
   state.spotOpenAt = payload.openAt;
   state.spot = Highcharts.chart("spot-chart", {
-    chart: { type: "line", height: 220, spacingTop: 16, zoomType: "x", alignTicks: false },
+    chart: { type: "line", spacingTop: 16, zoomType: "x", alignTicks: false },
     title: {
       useHTML: true,
       text: spotTitleHTML(payload.last, spyLast),
       align: "left", style: { fontSize: "13px" },
     },
-    subtitle: { text: spotRvSubtitle(), align: "left", style: { fontSize: "10px", color: "#b26a00" } },
+    subtitle: { text: spotRvSubtitle(), align: "left", style: { fontSize: "10px", color: "#6b3f00" } },
     credits: { enabled: false },
     legend: { enabled: true, itemStyle: { fontSize: "10px" } },
     xAxis: { type: "datetime", crosshair: true, min: payload.sessionStart || null, max: payload.sessionEnd || null },
     yAxis: [
       {
-        title: { text: TICKER, style: { color: "rgb(0,128,0)", fontSize: "10px" } },
+        title: { text: spotAxisTitle(), style: { color: "rgb(0,128,0)", fontSize: "10px" } },
         labels: { style: { color: "rgb(0,128,0)" } },
         ...spotTickerAxisLines(),
       },
@@ -1958,8 +1958,38 @@ function spotTickerAxisLines() {
   if (!b) return { plotLines: lines, softMin: null, softMax: null };
   const rvLine = (v, sign) => ({ value: v, color: "rgba(230,120,0,0.45)", dashStyle: "ShortDot", width: 1, zIndex: 3,
     label: { text: `RV ${sign}2σ $${fmt(v)} (${exp.expiry})`, align: "right", x: -4, y: sign === "+" ? -3 : 11,
-      style: { color: "#b26a00", fontSize: "9px", textOutline: "2px #fff" } } });
-  return { plotLines: lines.concat(rvLine(b.hi, "+"), rvLine(b.lo, "-")), softMin: b.lo, softMax: b.hi };
+      style: { color: "#6b3f00", fontSize: "9px", textOutline: "2px #fff" } } });
+  const fit = state.spotFitY;
+  return { plotLines: lines.concat(rvLine(b.hi, "+"), rvLine(b.lo, "-")), softMin: fit ? null : b.lo, softMax: fit ? null : b.hi };
+}
+
+function spotAxisTitle() {
+  return state.spotFitY ? `${TICKER} (fit)` : TICKER;
+}
+
+// Double-click the ticker (left) axis: toggle fit-to-price vs. stretched to keep the RV 2σ lines in view.
+function toggleSpotFitY() {
+  if (!state.spot) return;
+  state.spotFitY = !state.spotFitY;
+  state.spot.yAxis[0].update({ ...spotTickerAxisLines(), title: { text: spotAxisTitle() } }, true);
+}
+
+const spotChartEl = document.getElementById("spot-chart");
+if (spotChartEl) {
+  spotChartEl.addEventListener("dblclick", (ev) => {
+    const c = state.spot;
+    if (!c) return;
+    const e = c.pointer.normalize(ev);
+    if (e.chartX < c.plotLeft) toggleSpotFitY();
+  });
+  // Follow the drag-resized container height.
+  if (window.ResizeObserver) {
+    let raf = 0;
+    new ResizeObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => { if (state.spot) state.spot.reflow(); });
+    }).observe(spotChartEl);
+  }
 }
 
 function updateSpotRvLines() {
