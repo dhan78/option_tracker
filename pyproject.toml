@@ -7,10 +7,9 @@ name = "option-tracker"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 dependencies = [
     "requests>=2.31.0",
-    "simplejson>=3.20.1",
     "pandas>=2.0.0",
     "numpy>=1.26.0",
     "python-dateutil>=2.8.2",

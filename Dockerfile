@@ -1,5 +1,5 @@
 # FastAPI + Highcharts option-tracker dashboard
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

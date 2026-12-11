@@ -4,7 +4,7 @@ A Python-based dashboard for tracking and analyzing stock options using Dash.
 
 ## Requirements
 
-- Python 3.11 or higher (system install — managed Pythons are blocked by JPM group policy)
+- Python 3.15 or higher (system install — managed Pythons are blocked by JPM group policy)
 - [`uv`](https://docs.astral.sh/uv/) installed
 
 ## One-time setup (JPM corporate environment)

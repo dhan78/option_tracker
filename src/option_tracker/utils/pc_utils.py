@@ -20,7 +20,7 @@ import dateutil.parser as dparse
 import requests
 import numpy as np
 import pandas as pd
-import simplejson as json
+import json
 
 _SQRT2 = math.sqrt(2.0)
 
@@ -160,22 +160,58 @@ def get_headers():
     return {'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.'+ str(random.random())+' Safari/537.36'}
 
 
-_http_local = threading.local()
+def _make_http_session():
+    s = requests.Session()
+    s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # stay stateless like bare requests.get
+    # One urllib3 pool (thread-safe) shared by every worker thread: a warm TLS/proxy
+    # connection is reused whichever thread asks, instead of each new thread paying a 0.7-2s handshake.
+    adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+_http_session = _make_http_session()
 
 
 def http_get(url, **kwargs):
-    """requests.get over a per-thread pooled Session: keeps TLS/proxy connections alive (~0.5s saved per call)."""
-    s = getattr(_http_local, "session", None)
-    if s is None:
-        s = _http_local.session = requests.Session()
-        s.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # stay stateless like bare requests.get
+    """requests.get over a shared pooled Session: keeps TLS/proxy connections alive across threads."""
     kwargs.setdefault("headers", get_headers())
-    return s.get(url, **kwargs)
+    return _http_session.get(url, **kwargs)
 
 
 def et_now():
     """Current ET wall-clock as a naive datetime, independent of the host timezone."""
     return datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+
+
+MIN_TENOR_DAYS = 5 / 390  # 5 trading minutes: keeps expiring-today IV solvable
+
+
+def trading_days_to_expiry(expiry_date, now=None):
+    """Trading days to the expiry's 4pm close, counting only what's left of today's session (0 once it has passed)."""
+    now = now or et_now()
+    today = now.date()
+    left_today = 0.0
+    if np.is_busday(today):
+        session_open = now.replace(hour=9, minute=30, second=0, microsecond=0)
+        session_close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+        left_today = min(max((session_close - max(now, session_open)).total_seconds() / 23400.0, 0.0), 1.0)
+    later = float(np.busday_count(np.datetime64(today, "D") + 1, np.datetime64(expiry_date, "D") + 1))
+    return left_today + max(later, 0.0)
+
+
+def is_regular_session(market_status, now=None):
+    """True during the 9:30-16:00 ET cash session. Nasdaq's text varies: "Open", "Market Open", "U.S. Trading Session"."""
+    now = now or et_now()
+    if now.weekday() >= 5:
+        return False
+    if not (now.replace(hour=9, minute=30, second=0, microsecond=0) <= now <= now.replace(hour=16, minute=0, second=0, microsecond=0)):
+        return False
+    s = str(market_status or "").lower()
+    if any(k in s for k in ("pre", "after", "post", "overnight", "extended", "closed")):
+        return False
+    return "open" in s or "trading session" in s
 
 
 # --- Risk-free rate from the US Treasury par yield curve ---
@@ -360,7 +396,7 @@ class DB():
         cur = conn.cursor()
         cur.execute(sql_str)
         ret_rows = cur.fetchall()
-        ret_df = pd.DataFrame.from_dict(ret_rows)
+        ret_df = pd.DataFrame(ret_rows)
         ret_df.columns = [description[0] for description in cur.description]
         return ret_df
 
@@ -373,7 +409,7 @@ class DB():
         cur = conn.cursor()
         cur.execute(sql_str)
         ret_rows = cur.fetchall()
-        ret_df = pd.DataFrame.from_dict(ret_rows)
+        ret_df = pd.DataFrame(ret_rows)
         ret_df.columns = [description[0] for description in cur.description]
         return ret_df
 
@@ -383,7 +419,7 @@ class DB():
         cur = conn.cursor()
         cur.execute(sql_str)
         ret_rows = cur.fetchall()
-        ret_df = pd.DataFrame.from_dict(ret_rows)
+        ret_df = pd.DataFrame(ret_rows)
         ret_df.columns = [description[0] for description in cur.description]
         return ret_df
 
@@ -397,7 +433,7 @@ class DB():
         cur = conn.cursor()
         cur.execute(sql_str)
         ret_rows = cur.fetchall()
-        ret_df = pd.DataFrame.from_dict(ret_rows)
+        ret_df = pd.DataFrame(ret_rows)
         ret_df.columns = [description[0] for description in cur.description]
         return ret_df
 
@@ -441,11 +477,12 @@ class Ticker():
 
     def get_lastSalePrice(self): #Realtime price
         url = f'https://api.nasdaq.com/api/quote/{self.ticker}/info?assetclass=stocks'
-        # url = 'https://api.nasdaq.com/api/quote/TSLA/realtime-trades?&limit=10&fromTime=00:00'
-        response = http_get(url, headers=get_headers())
-        lastSalePrice = response.json()['data']['primaryData']['lastSalePrice']
-        netChange = response.json()['data']['primaryData']['netChange']
-        self.marketStatus = response.json()['data']['marketStatus']
+        data = http_get(url, headers=get_headers()).json().get('data')
+        if not data:  # unknown symbol (or an ETF): Nasdaq answers {"data": null}
+            raise ValueError(f"Nasdaq has no stock quote for {self.ticker!r}")
+        lastSalePrice = data['primaryData']['lastSalePrice']
+        netChange = data['primaryData']['netChange']
+        self.marketStatus = data['marketStatus']
 
         self.lastSalePrice = float(re.findall(r"\d+\.\d+", lastSalePrice.replace(',', ''))[0])
         
@@ -551,7 +588,8 @@ class Ticker():
         expiry_close = expiry_date.replace(hour=16, minute=0, second=0, microsecond=0)
         _now = et_now()
         cal_days = max((expiry_close - _now).total_seconds() / 86400.0, 0.0)
-        bus_days = max(float(np.busday_count(_now.date(), expiry_close.date())), 0.25)
+        # Session-aware: a whole-day floor inflated same-day IV ~2x at the open and crushed it after ~2:30pm.
+        bus_days = max(trading_days_to_expiry(expiry_close.date(), _now), MIN_TENOR_DAYS)
         time_to_expiry = max(bus_days / 252.0, 1e-5)
         risk_free_rate = get_risk_free_rate(cal_days)
         
@@ -575,49 +613,56 @@ class Ticker():
             else:
                 df_expiry[f'{_side}_mark'] = _last
         
-        # Calculate IV for each row
-        for idx in df_expiry.index:
+        # Calculate IV for each row. Read/write whole columns once: per-cell df.loc
+        # access was ~80% of this method's time, the root-finding itself ~20%.
+        expiry_key = expirydt if isinstance(expirydt, str) else pd.to_datetime(expirydt).strftime('%b-%d-%Y')
+        strikes = df_expiry['strike'].tolist()
+        c_marks = df_expiry['c_mark'].tolist()
+        p_marks = df_expiry['p_mark'].tolist()
+        c_ivs = [None] * len(strikes)
+        p_ivs = [None] * len(strikes)
+        guesses = self._prev_iv_guesses
+        for i, strike in enumerate(strikes):
             try:
-                strike = df_expiry.loc[idx, 'strike']
-                
                 # Look up previous IV for warm-start
-                expiry_key = expirydt if isinstance(expirydt, str) else pd.to_datetime(expirydt).strftime('%b-%d-%Y')
-                c_guess = self._prev_iv_guesses.get((expiry_key, strike, 'call'))
-                p_guess = self._prev_iv_guesses.get((expiry_key, strike, 'put'))
-                
+                c_guess = guesses.get((expiry_key, strike, 'call'))
+                p_guess = guesses.get((expiry_key, strike, 'put'))
+
                 # Calculate current call IV
-                if df_expiry.loc[idx, 'c_mark'] > 0.02:
+                if c_marks[i] > 0.02:
                     c_iv = self.calculate_implied_volatility(
-                        df_expiry.loc[idx, 'c_mark'], 
-                        stock_price, 
-                        strike, 
-                        time_to_expiry, 
+                        c_marks[i],
+                        stock_price,
+                        strike,
+                        time_to_expiry,
                         risk_free_rate=risk_free_rate,
                         option_type='call',
                         initial_guess=c_guess
                     )
-                    df_expiry.loc[idx, 'c_IV'] = c_iv
+                    c_ivs[i] = c_iv
                     if c_iv is not None:
-                        self._prev_iv_guesses[(expiry_key, strike, 'call')] = c_iv
-                
+                        guesses[(expiry_key, strike, 'call')] = c_iv
+
                 # Calculate current put IV
-                if df_expiry.loc[idx, 'p_mark'] > 0.02:
+                if p_marks[i] > 0.02:
                     p_iv = self.calculate_implied_volatility(
-                        df_expiry.loc[idx, 'p_mark'], 
-                        stock_price, 
-                        strike, 
-                        time_to_expiry, 
+                        p_marks[i],
+                        stock_price,
+                        strike,
+                        time_to_expiry,
                         risk_free_rate=risk_free_rate,
                         option_type='put',
                         initial_guess=p_guess
                     )
-                    df_expiry.loc[idx, 'p_IV'] = p_iv
+                    p_ivs[i] = p_iv
                     if p_iv is not None:
-                        self._prev_iv_guesses[(expiry_key, strike, 'put')] = p_iv
-            
+                        guesses[(expiry_key, strike, 'put')] = p_iv
+
             except Exception as e:
                 # Skip this row if calculation fails
                 continue
+        df_expiry['c_IV'] = pd.Series(c_ivs, index=df_expiry.index, dtype=object)
+        df_expiry['p_IV'] = pd.Series(p_ivs, index=df_expiry.index, dtype=object)
         
         # Convert to percentage for display (rounded to 2 decimals)
         df_expiry['c_IV_%'] = (df_expiry['c_IV'] * 100).astype(float).round(2)
@@ -646,7 +691,7 @@ class Ticker():
         table = data.get('table') if isinstance(data, dict) else None
         rows = table.get('rows') if isinstance(table, dict) else None
         if rows:
-            df = pd.DataFrame.from_dict(rows)
+            df = pd.DataFrame(rows)
             self.dataSource = 'Nasdaq'
         else:
             print('No data returned from Nasdaq API')
@@ -655,14 +700,13 @@ class Ticker():
 
         df['expirygroup'] = df['expirygroup'].apply(lambda x: pd.to_datetime(x))
         df['expirygroup']=df['expirygroup'].ffill(axis=0)
-        df.dropna(inplace=True)
+        df = df.dropna()
         # Nasdaq formats values >= 1,000 with commas, which to_numeric would turn into NaN.
         num_cols = df.filter(regex="^(c_|p_|strike)").columns.difference(['c_colour', 'p_colour'])
         df[num_cols] = df[num_cols].apply(lambda s: s.astype(str).str.replace(',', '', regex=False))
         df['load_dt'] = load_dt
         df['load_tm'] = now.strftime('%H:%M:%S')
-        # Nasdaq reports "Open" (older responses: "Market Open"); skip pre/after-hours.
-        if 'open' in str(self.marketStatus).lower():
+        if is_regular_session(self.marketStatus):
             if self.lastDataStoreTime is None or (datetime.today()-self.lastDataStoreTime).total_seconds()/60 > 15:
                 self.lastDataStoreTime = datetime.today()
                 db.store_data(p_df=df.assign(tsla_spot_price=self.lastSalePrice), p_load_dt=load_dt, ticker=self.ticker)

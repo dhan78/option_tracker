@@ -693,14 +693,19 @@ function recordPinPoint(gex) {
   const h = state.pinHistory;
   const now = etAsUtcMs();
   if (h.length && now - h[h.length - 1].t < 3000) return; // dedupe rapid re-renders
-  h.push({ t: now, spot: S, flip: gex.flip, put_wall: gex.put_wall, call_wall: gex.call_wall, total_mm: gex.total_mm, atm_iv: atmIv() });
+  h.push({ t: now, spot: S, flip: gex.flip, put_wall: gex.put_wall, call_wall: gex.call_wall, total_mm: gex.total_mm, atm_iv: inCashSession(now) ? atmIv() : null });
   if (h.length > 2500) h.shift();
 }
 
-// Front-expiry ATM implied vol (%) from the current payload.
+// 9:30-16:00 ET on weekdays; `t` is ET-as-UTC ms.
+function inCashSession(t) {
+  const d = new Date(t), m = d.getUTCHours() * 60 + d.getUTCMinutes(), wd = d.getUTCDay();
+  return wd >= 1 && wd <= 5 && m >= 570 && m <= 960;
+}
+
+// Front-expiry ATM implied vol (%); the server rolls off today's expiry at noon ET.
 function atmIv() {
-  const p = state.current;
-  const v = p && p.expiries && p.expiries[0] && p.expiries[0].atm && p.expiries[0].atm.avg_iv;
+  const v = state.current && state.current.front_iv && state.current.front_iv.iv;
   return v != null ? +v : null;
 }
 
@@ -1468,7 +1473,7 @@ setInterval(() => {
 function applyDelta(msg) {
   const cur = state.current;
   if (!cur) return;
-  ["lastSalePrice", "prevClose", "marketStatus", "dataSource", "timestamp", "gex", "charm", "wheel"].forEach((k) => {
+  ["lastSalePrice", "prevClose", "marketStatus", "dataSource", "timestamp", "front_iv", "gex", "charm", "wheel"].forEach((k) => {
     if (msg[k] !== undefined) cur[k] = msg[k];
   });
   const changed = new Set();

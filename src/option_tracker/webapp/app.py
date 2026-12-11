@@ -8,6 +8,7 @@ import os
 import pathlib
 import time
 import traceback
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -17,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
-from option_tracker.utils.pc_utils import get_headers, http_get
+from option_tracker.utils.pc_utils import get_headers, http_get, is_regular_session
 from option_tracker.webapp.data import (
     build_option_chain_payload,
     build_leap_payload,
@@ -53,35 +54,49 @@ def _et_epoch_ms():
     et = datetime.now(ZoneInfo("America/New_York"))
     return int(et.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
-app = FastAPI(title="Options Pulse")
 
 # Record pin snapshots continuously (k=0.3) so the tracker keeps filling even with
 # no browser open. Shares the 14s chain cache, so it adds no extra Nasdaq load.
 _PIN_RECORD_INTERVAL = 30
 
 
+async def _record_one(ticker):
+    try:
+        payload = await asyncio.to_thread(get_cached_option_chain, ticker)
+        if not is_regular_session(payload.get("marketStatus")):
+            return  # overnight quotes are stale; the >1h gap then starts a fresh session
+        expiries = payload.get("expiries") or []
+        gex = await asyncio.to_thread(
+            _compute_gex, expiries, payload.get("lastSalePrice"), 0.3
+        )
+        atm_iv = (payload.get("front_iv") or {}).get("iv")
+        record_pin(gex, atm_iv, ticker)
+        cm = payload.get("cm_iv") or {}
+        record_iv_daily(atm_iv, payload.get("marketStatus"), ticker, cm30=cm.get("cm30"),
+                        cm7=cm.get("cm7"), earn30=_earnings_within(ticker, 30), dte1=payload.get("dte1"))
+    except Exception:
+        traceback.print_exc()
+
+
 async def _pin_recorder():
     while True:
-        for ticker in get_tracked_tickers():
-            try:
-                payload = await asyncio.to_thread(get_cached_option_chain, ticker)
-                expiries = payload.get("expiries") or []
-                gex = await asyncio.to_thread(
-                    _compute_gex, expiries, payload.get("lastSalePrice"), 0.3
-                )
-                atm_iv = ((expiries[0] or {}).get("atm") or {}).get("avg_iv") if expiries else None
-                record_pin(gex, atm_iv, ticker)
-                cm = payload.get("cm_iv") or {}
-                record_iv_daily(atm_iv, payload.get("marketStatus"), ticker, cm30=cm.get("cm30"),
-                                cm7=cm.get("cm7"), earn30=_earnings_within(ticker, 30), dte1=payload.get("dte1"))
-            except Exception:
-                traceback.print_exc()
+        # Tickers rebuild under per-ticker locks, so refresh them concurrently.
+        await asyncio.gather(*(_record_one(t) for t in list(get_tracked_tickers())))
         await asyncio.sleep(_PIN_RECORD_INTERVAL)
 
 
-@app.on_event("startup")
-async def _start_background_tasks():
-    asyncio.create_task(_pin_recorder())
+@asynccontextmanager
+async def lifespan(_app):
+    task = asyncio.create_task(_pin_recorder())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="Options Pulse", lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
@@ -131,6 +146,7 @@ def _diff_message(last, payload):
         "dataSource": payload["dataSource"],
         "timestamp": payload["timestamp"],
         "expiries": changed,
+        "front_iv": payload.get("front_iv"),
         "gex": payload["gex"],
         "charm": payload["charm"],
         "wheel": payload["wheel"],
@@ -180,7 +196,7 @@ def api_gex(k: float = Query(0.0, ge=0.0, le=2.0), ticker: str = Query(DEFAULT_T
         spot = payload.get("lastSalePrice")
         expiries = payload.get("expiries") or []
         gex = _compute_gex(expiries, spot, blend_k=k)
-        atm_iv = ((expiries[0] or {}).get("atm") or {}).get("avg_iv") if expiries else None
+        atm_iv = (payload.get("front_iv") or {}).get("iv")
         return {
             "k": k,
             "gex": gex,

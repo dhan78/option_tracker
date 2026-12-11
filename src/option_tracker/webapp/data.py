@@ -37,6 +37,9 @@ from option_tracker.utils.pc_utils import (
     get_headers,
     http_get,
     et_now,
+    trading_days_to_expiry,
+    is_regular_session,
+    MIN_TENOR_DAYS,
 )
 
 
@@ -60,7 +63,8 @@ def _norm_ticker(t):
 _ticker_lock = threading.Lock()
 _tickers = {}
 
-_cache_lock = threading.Lock()
+_cache_lock = threading.Lock()  # guards _build_locks only
+_build_locks = {}  # ticker -> Lock: one rebuild per ticker at a time, tickers rebuild in parallel
 _caches = {}  # ticker -> {"ts", "payload"}
 
 # Tickers requested this run, so the background recorder knows what to keep filling.
@@ -176,7 +180,7 @@ def record_iv_daily(atm_iv, market_status=None, ticker=DEFAULT_TICKER, cm30=None
     """Upsert today's ATM-IV OHLC row plus constant-maturity / 1DTE closes. Only captures during market hours."""
     if atm_iv is None:
         return
-    if market_status is not None and "open" not in str(market_status).lower():
+    if market_status is not None and not is_regular_session(market_status):
         return  # skip pre/post-market and weekends so peaks reflect live sessions
     iv = _to_float(atm_iv)
     if iv is None or iv <= 0:
@@ -343,6 +347,20 @@ def _constant_maturity_iv(expiries, target_days, min_days=1.5):
     w = (target_days - d1) / (d2 - d1)
     var = (s1 * s1 * d1 * (1 - w) + s2 * s2 * d2 * w) / target_days
     return round(math.sqrt(var) * 100.0, 2)
+
+
+FRONT_IV_ROLL_HOUR = 12  # a same-day expiry's ATM IV turns to noise into the close
+
+
+def front_atm_iv(expiries, now=None):
+    """Front-expiry ATM IV (%): today's expiry until noon ET, then the next expiry."""
+    now = now or et_now()
+    today = now.strftime("%b-%d-%Y")
+    for e in expiries or []:
+        if e.get("expiry") == today and now.hour >= FRONT_IV_ROLL_HOUR:
+            continue
+        return {"expiry": e.get("expiry"), "iv": _to_float((e.get("atm") or {}).get("avg_iv"))}
+    return None
 
 
 def _dte1_iv(expiries):
@@ -543,8 +561,10 @@ def get_cached_option_chain(ticker=DEFAULT_TICKER, max_age_seconds=14):
     """
     ticker = _norm_ticker(ticker)
     _seen_tickers.add(ticker)
-    now = time.time()
     with _cache_lock:
+        lock = _build_locks.setdefault(ticker, threading.Lock())
+    now = time.time()
+    with lock:
         entry = _caches.get(ticker)
         if entry is not None and entry["payload"] is not None and now - entry["ts"] < max_age_seconds:
             return entry["payload"]
@@ -628,15 +648,6 @@ def _merge_daily_volume(df, ticker=DEFAULT_TICKER):
     return df
 
 
-def _bs_gamma(S, K, T, sigma):
-    """Black-Scholes gamma (per share); same for calls and puts."""
-    if S <= 0 or K <= 0 or T <= 0 or sigma <= 0:
-        return 0.0
-    vs = sigma * math.sqrt(T)
-    d1 = (math.log(S / K) + 0.5 * sigma * sigma * T) / vs
-    return math.exp(-0.5 * d1 * d1) / (math.sqrt(2 * math.pi) * S * vs)
-
-
 def _ncdf(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
@@ -662,17 +673,23 @@ def _prob_touch(S, H, T, sigma, r):
     return min(max(p, 0.0), 1.0)
 
 
-def _tenor_bus_days(expiry_date):
-    """Trading days to the expiry's 4pm close, counting only what's left of today's session (0 once it has passed)."""
-    now = et_now()
-    today = now.date()
-    left_today = 0.0
-    if np.is_busday(today):
-        session_open = now.replace(hour=9, minute=30, second=0, microsecond=0)
-        session_close = now.replace(hour=16, minute=0, second=0, microsecond=0)
-        left_today = min(max((session_close - max(now, session_open)).total_seconds() / 23400.0, 0.0), 1.0)
-    later = float(np.busday_count(np.datetime64(today) + 1, np.datetime64(expiry_date) + 1))
-    return left_today + max(later, 0.0)
+def _bs_gamma_vec(S, K, T, sigma):
+    """Vectorised Black-Scholes gamma (per share; same for calls and puts): S broadcasts against the per-leg arrays; legs with sigma <= 0 give 0."""
+    ok = (sigma > 0) & (K > 0) & (T > 0)
+    sig = np.where(ok, sigma, 1.0)
+    k = np.where(ok, K, 1.0)
+    vs = sig * np.sqrt(T)
+    d1 = (np.log(S / k) + 0.5 * sig * sig * T) / vs
+    return np.where(ok, np.exp(-0.5 * d1 * d1) / (math.sqrt(2 * math.pi) * S * vs), 0.0)
+
+
+def _num_col(g, name):
+    """Column as float64 with NaN for missing / non-numeric / infinite values."""
+    if name not in g.columns:
+        return np.full(len(g), np.nan)
+    a = np.array(pd.to_numeric(g[name], errors="coerce"), dtype=float)
+    a[~np.isfinite(a)] = np.nan
+    return a
 
 
 def _expiry_walls(g, spot, bus_days):
@@ -680,19 +697,19 @@ def _expiry_walls(g, spot, bus_days):
     if not spot or spot <= 0 or not bus_days or bus_days <= 0:
         return None, None
     T = bus_days / 252.0
-    by = {}
-    for _, row in g.iterrows():
-        K = _to_float(row.get("strike"))
-        if K is None or K <= 0:
-            continue
-        civ = _to_float(row.get("c_IV"))
-        piv = _to_float(row.get("p_IV"))
-        coi = _to_float(row.get("c_Openinterest")) or 0
-        poi = _to_float(row.get("p_Openinterest")) or 0
-        gg = (_bs_gamma(spot, K, T, civ) * coi if civ else 0) - (_bs_gamma(spot, K, T, piv) * poi if piv else 0)
-        by[K] = by.get(K, 0.0) + gg
-    if not by:
+    K = _num_col(g, "strike")
+    keep = K > 0
+    if not keep.any():
         return None, None
+    K = K[keep]
+    civ = np.nan_to_num(_num_col(g, "c_IV")[keep])
+    piv = np.nan_to_num(_num_col(g, "p_IV")[keep])
+    coi = np.nan_to_num(_num_col(g, "c_Openinterest")[keep])
+    poi = np.nan_to_num(_num_col(g, "p_Openinterest")[keep])
+    gg = _bs_gamma_vec(spot, K, T, civ) * coi - _bs_gamma_vec(spot, K, T, piv) * poi
+    by = {}
+    for k, v in zip(K.tolist(), gg.tolist()):
+        by[k] = by.get(k, 0.0) + v
     return max(by, key=by.get), min(by, key=by.get)
 
 
@@ -718,7 +735,9 @@ def _wheel_candidates(g, expirydt, spot, prev_spot, lower_2sigma, upper_2sigma):
     def _annual(prem, cap, days):
         return round(prem / cap * (365.0 / days) * 100.0, 1) if (prem and prem > 0 and cap and days > 0) else None
 
-    for _, row in g.iterrows():
+    cols = [c for c in ("strike", "c_IV", "p_IV", "c_Bid", "p_Bid", "c_Ask", "p_Ask",
+                        "c_Last", "p_Last", "c_Change", "p_Change") if c in g.columns]
+    for row in g[cols].to_dict("records"):
         K = _to_float(row.get("strike"))
         if K is None or K <= 0:
             continue
@@ -805,38 +824,30 @@ def _compute_gex(expiries, spot, blend_k=0.0):
         return None
 
     MULT = 100 * 0.01  # contract multiplier × 1% move
+    Ks, Ts, civs, cois, pivs, pois = (np.array([(x or 0.0) for x in col], dtype=float) for col in zip(*legs))
+
+    def leg_gamma(S):
+        """Per-leg net dealer gamma at spot(s) S; S may be a column vector for the whole curve."""
+        return _bs_gamma_vec(S, Ks, Ts, civs) * cois - _bs_gamma_vec(S, Ks, Ts, pivs) * pois
 
     def total_at(S):
-        s2 = S * S
-        tot = 0.0
-        for K, T, civ, coi, piv, poi in legs:
-            g = 0.0
-            if civ:
-                g += _bs_gamma(S, K, T, civ) * coi
-            if piv:
-                g -= _bs_gamma(S, K, T, piv) * poi
-            tot += g * s2
-        return tot * MULT
+        return float(leg_gamma(S).sum()) * S * S * MULT
 
     # Per-strike net GEX at the current spot, summed across expiries.
     s2 = spot * spot
     by_strike = {}
-    for K, T, civ, coi, piv, poi in legs:
-        g = 0.0
-        if civ:
-            g += _bs_gamma(spot, K, T, civ) * coi
-        if piv:
-            g -= _bs_gamma(spot, K, T, piv) * poi
+    for K, g in zip(Ks.tolist(), leg_gamma(spot).tolist()):
         by_strike[K] = by_strike.get(K, 0.0) + g * s2 * MULT
     strikes_sorted = sorted(by_strike)
 
     # Total GEX vs hypothetical spot: build the curve and every zero-crossing.
     lo, hi, n = spot * 0.80, spot * 1.18, 96
+    grid = [lo + (hi - lo) * i / (n - 1) for i in range(n)]
+    S_col = np.array(grid)[:, None]
+    totals = (leg_gamma(S_col).sum(axis=1) * (S_col[:, 0] ** 2) * MULT / 1e6).tolist()
     curve, flips = [], []
     prev_s = prev_v = None
-    for i in range(n):
-        S = lo + (hi - lo) * i / (n - 1)
-        v = total_at(S) / 1e6
+    for S, v in zip(grid, totals):
         curve.append([_to_float(S), _to_float(v)])
         if prev_v is not None:
             if v == 0:
@@ -986,7 +997,7 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
         atm = None
         upper_2sigma = lower_2sigma = bus_days = move = prob = None
         # Tenor that doesn't depend on IV: same-day expiries often have no solvable ATM IV late in the day.
-        tenor_bd = _tenor_bus_days(pd.to_datetime(expirydt, format="%b-%d-%Y").date())
+        tenor_bd = trading_days_to_expiry(pd.to_datetime(expirydt, format="%b-%d-%Y").date())
         if "c_IV_%" in g.columns and g["c_IV_%"].notna().any():
             atm_idx = (g["strike"] - last_price).abs().idxmin()
             atm_strike = _to_float(g.loc[atm_idx, "strike"])
@@ -1009,7 +1020,7 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
                 # 2σ move and the probability, so 3σ stays consistent with 2σ.
                 # Must match the IV solver's tenor (pc_utils): IV×√T then equals the price-implied move.
                 expiry_close = pd.to_datetime(expirydt, format="%b-%d-%Y").replace(hour=16)
-                bus_days = max(float(np.busday_count(et_now().date(), expiry_close.date())), 0.25)
+                bus_days = max(tenor_bd, MIN_TENOR_DAYS)
                 cal_days = max((expiry_close - et_now()).total_seconds() / 86400.0, 0.01)
                 sigma_dec = avg_iv / 100.0
                 T = bus_days / 252.0
@@ -1080,6 +1091,7 @@ def build_option_chain_payload(ticker=DEFAULT_TICKER):
         "timestamp": et_now().strftime("%I:%M %p"),
         "expiries": expiries,
         "cm_iv": {"cm30": _constant_maturity_iv(expiries, 30), "cm7": _constant_maturity_iv(expiries, 7)},
+        "front_iv": front_atm_iv(expiries),
         "dte1": _dte1_iv(expiries),
         "gex": _compute_gex(expiries, last_price),
         "charm": _compute_charm(expiries, last_price),
